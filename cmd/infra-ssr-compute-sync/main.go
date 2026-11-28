@@ -157,6 +157,7 @@ func buildDeps() (*usage.Service, lambdaLister, metricsQuerier, idleChecker) {
 
 			status := billing.NewService(standingStore, nil, "").
 				WithPlatformOrgs(platformfunded.FromProcessEnv()).
+				WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 				WithCreditWallet(true).
 				WithCreditAccess(creditAccess).
 				WithCreditCoordinator(rollout.NewGate(controller, shadow, coordinator), coordinator)

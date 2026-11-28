@@ -599,6 +599,7 @@ func buildDispatcher() *dispatcher {
 	)
 	svc := billing.NewService(store, stripeClient, returnURL).
 		WithPlatformOrgs(platformfunded.FromProcessEnv()).
+		WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 		WithCreditWallet(walletEnabled).
 		WithCreditAccess(creditAccess).
 		WithCreditPurchaseExecutor(creditrecovery.GuardManualPurchaseExecutor(

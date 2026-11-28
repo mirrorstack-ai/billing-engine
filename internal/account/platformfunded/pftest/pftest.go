@@ -12,8 +12,9 @@ import (
 	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 )
 
-// Use is one audit line: the gate that relied on the attribute and the org.
-type Use struct{ Gate, OrgID string }
+// Use is one audit line: the gate that relied on the attribute and the org or
+// the user (exactly one is set).
+type Use struct{ Gate, OrgID, UserID string }
 
 // Capture routes the default slog logger into memory for the rest of the test
 // (restored on cleanup; not for parallel tests) and returns a func listing every
@@ -45,7 +46,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	r.Attrs(func(a slog.Attr) bool { attrs[a.Key] = a.Value.String(); return true })
 	if attrs["event"] == platformfunded.AuditEvent {
 		h.mu.Lock()
-		h.uses = append(h.uses, Use{Gate: attrs["gate"], OrgID: attrs["org_id"]})
+		h.uses = append(h.uses, Use{Gate: attrs["gate"], OrgID: attrs["org_id"], UserID: attrs["user_id"]})
 		h.mu.Unlock()
 	}
 	return nil
