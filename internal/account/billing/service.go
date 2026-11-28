@@ -48,8 +48,8 @@ func NewService(store Store, stripe billingstripe.Client, returnURL string) *Ser
 }
 
 // WithPlatformOrgs installs PORG (internal/account/platformfunded). The default
-// empty set changes nothing; GetServiceStatus consults it only for an org with
-// no resolved funding.
+// empty set changes nothing; GetServiceStatus consults it FIRST for an org, so a
+// PORG org is never blocked, whatever account rows exist for it.
 func (s *Service) WithPlatformOrgs(set platformfunded.Set) *Service {
 	s.platformOrgs = set
 	return s
@@ -462,6 +462,15 @@ func (s *Service) GetServiceStatus(ctx context.Context, req GetServiceStatusRequ
 		return nil, err
 	}
 
+	// PORG (platformfunded) is tested FIRST: the platform carries this org's
+	// funding, so the card, funding and delinquency signals of whatever account
+	// rows exist for it (a card-less one included) never block it. An org
+	// outside PORG takes the ordinary path below, unchanged.
+	if req.OrgID != uuid.Nil && s.platformOrgs.Funded(req.OrgID) {
+		platformfunded.Audit(ctx, platformfunded.GateServiceState, req.OrgID)
+		return serviceStatusResponse(eligibility.Verdict{Reason: eligibility.ReasonEligible}), nil
+	}
+
 	var accountID uuid.UUID
 	var found bool
 	var err error
@@ -474,13 +483,6 @@ func (s *Service) GetServiceStatus(ctx context.Context, req GetServiceStatusRequ
 		return nil, Internal("account lookup failed", err)
 	}
 	if !found {
-		// PORG (platformfunded): an org with no resolved funding that the
-		// platform carries is NOT blocked on the card gate; an org outside
-		// PORG takes the blocked verdict below, unchanged.
-		if req.OrgID != uuid.Nil && s.platformOrgs.Funded(req.OrgID) {
-			platformfunded.Audit(ctx, platformfunded.GateServiceState, req.OrgID)
-			return serviceStatusResponse(eligibility.Verdict{Reason: eligibility.ReasonEligible}), nil
-		}
 		// No account (or unfunded org) ⇒ no card ⇒ blocked on the
 		// (unconditional) card gate.
 		return serviceStatusResponse(eligibility.Verdict{

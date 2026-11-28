@@ -6,8 +6,11 @@
 // list (PLATFORM_ORG_IDS, set by infrastructure as code) read once at process
 // start, so nothing a request carries can add an org to the set.
 //
-// It only FILLS A GAP: an org whose funding already resolves follows the
-// ordinary rules. It never opens an account, card, invoice or charge — a
+// It is tested FIRST in each gate (service status, register app, quote
+// change): an org in PORG is eligible whatever account rows exist for it — a
+// card-less, unfunded or delinquent account never blocks or refuses it (#385).
+// An org outside PORG follows the ordinary rules, unchanged. It never opens
+// an account, card, invoice or charge — a
 // platform-funded org's apps register as UNBILLED roster rows (account_id NULL,
 // migration 041), which every charge leg skips. Every use is logged under
 // AuditEvent with the gate that relied on it and the org id.
