@@ -123,6 +123,7 @@ func buildRouter() *webhook.Router {
 	standingStore := billing.NewStore(pool)
 	status := billing.NewService(standingStore, nil, "").
 		WithPlatformOrgs(platformfunded.FromProcessEnv()).
+		WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 		WithCreditWallet(walletEnabled).
 		WithCreditAccess(creditAccess)
 

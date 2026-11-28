@@ -23,7 +23,8 @@ type Service struct {
 	stripe        billingstripe.Client
 	returnURL     string
 	walletEnabled bool
-	platformOrgs  platformfunded.Set // PORG; the zero set is empty
+	platformOrgs  platformfunded.Set     // PORG; the zero set is empty
+	platformUsers platformfunded.UserSet // PUSR; the zero set is empty
 	// creditAccess is the account-scoped rollout mutation gate. Production
 	// roots install it from the API controller before any public credit RPC can
 	// name a wallet object. A nil selector preserves the component-test
@@ -52,6 +53,15 @@ func NewService(store Store, stripe billingstripe.Client, returnURL string) *Ser
 // PORG org is never blocked, whatever account rows exist for it.
 func (s *Service) WithPlatformOrgs(set platformfunded.Set) *Service {
 	s.platformOrgs = set
+	return s
+}
+
+// WithPlatformUsers installs PUSR (internal/account/platformfunded, #387). The
+// default empty set changes nothing; GetServiceStatus consults it FIRST for a
+// user, so a PUSR user is never blocked, whatever account rows exist for it.
+// No other gate on this Service reads it.
+func (s *Service) WithPlatformUsers(set platformfunded.UserSet) *Service {
+	s.platformUsers = set
 	return s
 }
 
@@ -468,6 +478,13 @@ func (s *Service) GetServiceStatus(ctx context.Context, req GetServiceStatusRequ
 	// outside PORG takes the ordinary path below, unchanged.
 	if req.OrgID != uuid.Nil && s.platformOrgs.Funded(req.OrgID) {
 		platformfunded.Audit(ctx, platformfunded.GateServiceState, req.OrgID)
+		return serviceStatusResponse(eligibility.Verdict{Reason: eligibility.ReasonEligible}), nil
+	}
+	// PUSR (#387), the same rule for a user (owner is a user XOR an org): a
+	// listed user is eligible before any account lookup; every other user
+	// takes the ordinary path below, unchanged.
+	if req.UserID != uuid.Nil && s.platformUsers.Funded(req.UserID) {
+		platformfunded.AuditUser(ctx, platformfunded.GateServiceState, req.UserID)
 		return serviceStatusResponse(eligibility.Verdict{Reason: eligibility.ReasonEligible}), nil
 	}
 

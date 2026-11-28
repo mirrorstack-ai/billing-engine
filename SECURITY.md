@@ -354,6 +354,19 @@ with gate and org id; that log line is the whole audit trail, not a durable
 table. If a PORG org later designates funding, the attach sweep bills its
 unbilled apps from that instant, as for any org.
 
+The same attribute exists for a short list of the platform's own USERS (PUSR,
+config key `PLATFORM_USER_IDS`, at most 8, `platformfunded.ParseUsers`), so an
+account-level agent turn of our own test account is not refused on the card
+gate. It has the same properties: derived from that config list only, with no
+setter, route, RPC or table; parsed all-or-nothing, so a malformed, nil or
+surplus entry gives the empty set and an ERROR log; immutable after parse. It is
+read by ONE gate, `GetServiceStatus`, tested first for a user request; register
+app, quote change and every charge leg never read it. It opens no account and
+writes no charge, and the agent's spend ceilings in `api-platform` still bind a
+listed user. Each use logs `platform_funded.used` with gate `service_status` and
+the `user_id` only, never an email or a name. The empty set, the default on
+every stage, changes nothing.
+
 ## 5 · What we assume, and what breaks when the assumption is wrong
 
 An honest threat model is mostly a list of assumptions. Each of these names what

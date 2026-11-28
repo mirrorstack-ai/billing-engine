@@ -154,7 +154,8 @@ func buildLegacyRestampRunner() legacyRestampRunner {
 	// legacy card/invoice standing even if an account's stale billing_mode still
 	// says credits. NotifyOwner performs the existing idempotent status+POST.
 	legacyStatus := billing.NewService(billing.NewStore(pool), nil, "").
-		WithPlatformOrgs(platformfunded.FromProcessEnv())
+		WithPlatformOrgs(platformfunded.FromProcessEnv()).
+		WithPlatformUsers(platformfunded.UsersFromProcessEnv())
 	notifier := standing.NewNotifierFromEnvWithStatus(
 		pool,
 		legacyStatus,
@@ -369,6 +370,7 @@ func buildService() *cycle.Service {
 
 			standingSvc := billing.NewService(standingStore, nil, "").
 				WithPlatformOrgs(platformfunded.FromProcessEnv()).
+				WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 				WithCreditWallet(true).
 				WithCreditAccess(creditAccess).
 				WithCreditCoordinator(rollout.NewGate(controller, nil, coordinator), coordinator)
