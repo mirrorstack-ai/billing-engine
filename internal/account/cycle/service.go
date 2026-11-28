@@ -245,8 +245,8 @@ func (s *Service) WithNow(now func() time.Time) *Service {
 }
 
 // WithPlatformOrgs installs PORG (internal/account/platformfunded). The default
-// empty set changes nothing; a set only fills the "org has no resolved funding"
-// gap in RegisterApp and QuoteChange.
+// empty set changes nothing; RegisterApp and QuoteChange consult it FIRST for an
+// org owner, whatever account rows exist for that org.
 func (s *Service) WithPlatformOrgs(set platformfunded.Set) *Service {
 	s.platformOrgs = set
 	return s

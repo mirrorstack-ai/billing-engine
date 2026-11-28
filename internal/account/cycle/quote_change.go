@@ -197,10 +197,12 @@ func (s *Service) QuoteChange(ctx context.Context, req QuoteChangeRequest) (*Quo
 	// once per distinct id, refused as NotFound (one message for unregistered,
 	// deleted and foreign, so the answer is no oracle for another tenant's app)
 	// and its current plan seeds set_plan's pricing below.
-	// A platform-funded org (PORG) answers "ok" with no account: its apps are
-	// the UNBILLED roster rows (account_id NULL) it registered itself, owned by
-	// the org. Nothing else resolves to "ok" without an account.
-	unbilledOwner := accountID == uuid.Nil && standing == QuoteStandingOK
+	// A platform-funded org (PORG) answers "ok" whatever its account rows: its
+	// apps are the UNBILLED roster rows (account_id NULL) it registered itself,
+	// owned by the org, plus any billed to its own resolved account. Nothing
+	// else resolves to "ok" without an account.
+	unbilledOwner := standing == QuoteStandingOK &&
+		(accountID == uuid.Nil || s.platformOrgs.Funded(req.OwnerOrgID))
 	existingAppPlan, err := s.quoteOwnedAppPlans(ctx, req, accountID, unbilledOwner)
 	if err != nil {
 		var billingErr *billing.Error
@@ -308,7 +310,8 @@ func (s *Service) QuoteChange(ctx context.Context, req QuoteChangeRequest) (*Quo
 // else is NotFound with one message, so a quote never prices an app the real
 // SetAppPlan / SyncAppModules would refuse and never reveals another tenant's
 // plan through the prorated upgrade amount. An owner whose account did not
-// resolve (accountID is nil) owns no app. A non-billing error is a store
+// resolve (accountID is nil) owns no app, except a PORG org (unbilledOwner),
+// which also owns its UNBILLED rows. A non-billing error is a store
 // failure, which the caller degrades to an unknown quote.
 func (s *Service) quoteOwnedAppPlans(ctx context.Context, req QuoteChangeRequest, accountID uuid.UUID, unbilledOwner bool) (map[uuid.UUID]usage.Plan, error) {
 	plans := make(map[uuid.UUID]usage.Plan)
@@ -327,7 +330,8 @@ func (s *Service) quoteOwnedAppPlans(ctx context.Context, req QuoteChangeRequest
 		if err != nil {
 			return nil, err
 		}
-		if !found || app.Deleted || app.AccountID != accountID || app.OwnerOrgID != req.OwnerOrgID {
+		billedHere := app.AccountID == accountID || (unbilledOwner && app.AccountID == uuid.Nil)
+		if !found || app.Deleted || !billedHere || app.OwnerOrgID != req.OwnerOrgID {
 			return nil, notOwned
 		}
 		plans[step.AppID] = effectivePlan(app)
@@ -336,7 +340,8 @@ func (s *Service) quoteOwnedAppPlans(ctx context.Context, req QuoteChangeRequest
 }
 
 // quoteOwnerStanding mirrors fundedOwnerAccount's checks exactly — the SAME
-// store reads, in the SAME order — but reports a QuoteChangeStanding instead
+// store reads, in the SAME order (a PORG org's resolve read excepted, see
+// below) — but reports a QuoteChangeStanding instead
 // of failing closed, since a preview must answer for an owner who has not
 // funded yet rather than erroring. activatedAt is zero whenever no activation
 // anchor was found (including every non-OK standing except a non-activated
@@ -365,15 +370,21 @@ func (s *Service) quoteOwnerStanding(ctx context.Context, ownerUserID, ownerOrgI
 		if e != nil {
 			return uuid.Nil, time.Time{}, QuoteStandingUnknown, e
 		}
-		if !funded {
-			// PORG (platformfunded): "ok" with a NIL account, the shape
+		if s.platformOrgs.Funded(ownerOrgID) {
+			// PORG (platformfunded) decides the standing FIRST, whatever
+			// account rows exist (a card-less one included): "ok", the answer
 			// fundedOwnerAccount gives RegisterApp. Never a new standing value:
 			// api-platform's money gate reads only ok and funding_required. The
-			// amounts stay the list prices; none of them is collected.
-			if s.platformOrgs.Funded(ownerOrgID) {
-				platformfunded.Audit(ctx, platformfunded.GateQuoteChange, ownerOrgID)
-				return uuid.Nil, time.Time{}, QuoteStandingOK, nil
+			// amounts stay the list prices; none of them is collected. A
+			// resolved account is still returned, only so the org's apps
+			// already billed to it stay quotable (quoteOwnedAppPlans).
+			platformfunded.Audit(ctx, platformfunded.GateQuoteChange, ownerOrgID)
+			if !funded {
+				id = uuid.Nil
 			}
+			return id, time.Time{}, QuoteStandingOK, nil
+		}
+		if !funded {
 			return uuid.Nil, time.Time{}, QuoteStandingFundingRequired, nil
 		}
 		at, activated, e := s.store.AccountActivation(ctx, id)
