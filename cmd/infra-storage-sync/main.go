@@ -208,6 +208,7 @@ func buildUsageService() *usage.Service {
 
 			status := billing.NewService(standingStore, nil, "").
 				WithPlatformOrgs(platformfunded.FromProcessEnv()).
+				WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 				WithCreditWallet(true).
 				WithCreditAccess(creditAccess).
 				WithCreditCoordinator(rollout.NewGate(controller, shadow, coordinator), coordinator)
@@ -252,7 +253,8 @@ func handler(svc *usage.Service, lister objectLister, bucket string) func(contex
 func logResult(ctx context.Context, msg string, res syncResult) {
 	slog.InfoContext(ctx, msg,
 		"samples", res.Samples, "prefixes", res.Prefixes, "recorded", res.Recorded,
-		"deduped", res.Deduped, "skipped", res.Skipped, "row_errors", res.RowErrors,
+		"deduped", res.Deduped, "skipped_not_module", res.SkippedNotModule,
+		"skipped_malformed", res.SkippedMalformed, "row_errors", res.RowErrors,
 		"failed", res.Failed)
 }
 

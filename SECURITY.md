@@ -336,21 +336,36 @@ no intent has executed.
 
 ---
 
-### The platform-funded attribute fills one gap and creates nothing
+### The platform-funded attribute wins its gates and creates nothing
 
 `platform_funded` lets the platform's own orgs (PORG, config key
 `PLATFORM_ORG_IDS`, `internal/account/platformfunded`) create apps and stay
 served without a card. It is derived, not stored: membership is a pure function
 of that config list, so no column, route, RPC or operator can grant it, and a
-malformed list fails closed to empty (`platformfunded.Parse`). It applies only
-where an org has no resolved funding (`fundedOwnerAccount`,
-`quoteOwnerStanding`, `GetServiceStatus`). It opens no account and writes no
-charge: the app registers as an unbilled roster row (`account_id` NULL) that the
+malformed list fails closed to empty (`platformfunded.Parse`). It is tested
+FIRST in its three gates (`fundedOwnerAccount`, `quoteOwnerStanding`,
+`GetServiceStatus`), so a card-less or delinquent account row for a PORG org
+never blocks or refuses it; an org outside PORG is untouched. A PORG org still
+obeys the agent's own spend ceilings, which live in `api-platform`. It opens no
+account and writes no charge: the app registers as an unbilled roster row (`account_id` NULL) that the
 charge legs skip (`AppsPendingProration` filters `account_id IS NOT NULL`;
 module timers need an account). Each use logs the event `platform_funded.used`
 with gate and org id; that log line is the whole audit trail, not a durable
 table. If a PORG org later designates funding, the attach sweep bills its
 unbilled apps from that instant, as for any org.
+
+The same attribute exists for a short list of the platform's own USERS (PUSR,
+config key `PLATFORM_USER_IDS`, at most 8, `platformfunded.ParseUsers`), so an
+account-level agent turn of our own test account is not refused on the card
+gate. It has the same properties: derived from that config list only, with no
+setter, route, RPC or table; parsed all-or-nothing, so a malformed, nil or
+surplus entry gives the empty set and an ERROR log; immutable after parse. It is
+read by ONE gate, `GetServiceStatus`, tested first for a user request; register
+app, quote change and every charge leg never read it. It opens no account and
+writes no charge, and the agent's spend ceilings in `api-platform` still bind a
+listed user. Each use logs `platform_funded.used` with gate `service_status` and
+the `user_id` only, never an email or a name. The empty set, the default on
+every stage, changes nothing.
 
 ## 5 · What we assume, and what breaks when the assumption is wrong
 

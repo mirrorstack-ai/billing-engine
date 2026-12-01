@@ -391,6 +391,15 @@ func (s *Service) fundedOwnerAccount(ctx context.Context, ownerUserID, ownerOrgI
 		}
 		accountID = id
 	} else {
+		// PORG (platformfunded) is tested FIRST, whatever account rows exist
+		// for the org (a card-less one included): the app registers UNBILLED
+		// (account_id NULL, a shape no charge leg picks up) and no account,
+		// card or charge is opened. An org outside PORG takes the ordinary
+		// path below, unchanged.
+		if s.platformOrgs.Funded(ownerOrgID) {
+			platformfunded.Audit(ctx, platformfunded.GateRegisterApp, ownerOrgID)
+			return uuid.Nil, nil
+		}
 		// Org leg: ResolveOrgFundedAccount already gates designation existence
 		// AND activation ("the pointer never flips to an unfunded account").
 		id, funded, err := s.store.ResolveOrgFundedAccount(ctx, ownerOrgID)
@@ -398,13 +407,6 @@ func (s *Service) fundedOwnerAccount(ctx context.Context, ownerUserID, ownerOrgI
 			return uuid.Nil, billing.Internal("org account resolution failed", err)
 		}
 		if !funded {
-			// PORG (platformfunded): the app registers UNBILLED (account_id
-			// NULL, a shape no charge leg picks up): no account, card or charge
-			// is opened. An org outside PORG falls through to the refusal below.
-			if s.platformOrgs.Funded(ownerOrgID) {
-				platformfunded.Audit(ctx, platformfunded.GateRegisterApp, ownerOrgID)
-				return uuid.Nil, nil
-			}
 			return uuid.Nil, billing.PaymentRequired("organization has no funding: designate funding before creating an app")
 		}
 		accountID = id
