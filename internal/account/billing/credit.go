@@ -203,6 +203,20 @@ func (s *Service) StartCreditPurchase(ctx context.Context, req StartCreditPurcha
 		return s.resumeCreditPurchase(ctx, creditPurchaseFromRecord(existing))
 	}
 
+	// 🔴 Refuse a FRESH purchase the executor cannot move, BEFORE writing it.
+	//
+	// The legacy collector is deleted, so an executor with no intent proposer
+	// refuses every fresh purchase (creditpurchase.ErrProposerUnarmed). Writing
+	// the pending row first left one stuck row per attempt and answered a 500
+	// (core-v2#2086 BILL-2). An idempotent replay above still resumes, because
+	// a row that already reached the provider must stay finishable.
+	if s.creditPurchases == nil {
+		return nil, Internal("manual credit purchase reconciler is not configured", nil)
+	}
+	if !s.creditPurchases.IntentProposerArmed() {
+		return nil, Unavailable("credit purchase is not available in this deployment")
+	}
+
 	purchase, err := s.store.CreatePendingCreditPurchase(ctx, accountID, req.AmountMicros, req.IdempotencyKey)
 	if err != nil {
 		// A concurrent retry may have won the global unique key after our read.
@@ -257,6 +271,9 @@ func (s *Service) resumeCreditPurchase(ctx context.Context, purchase CreditPurch
 	if err != nil {
 		if errors.Is(err, creditrecovery.ErrUnavailable) {
 			return nil, Unavailable("credit purchase recovery runtime is unavailable")
+		}
+		if errors.Is(err, creditpurchase.ErrProposerUnarmed) {
+			return nil, Unavailable("credit purchase is not available in this deployment")
 		}
 		return nil, Internal("reconcile manual credit purchase failed", err)
 	}

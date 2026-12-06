@@ -771,6 +771,13 @@ type GetAccountBillResponse struct {
 	PeriodStart time.Time `json:"period_start"`
 	PeriodEnd   time.Time `json:"period_end"`
 
+	// HasBillingAccount states whether the owner has an ms_billing.accounts row
+	// at all — the one wire signal for billing-account existence (#92). Every
+	// other field degrades to a zero bill when the row is absent, so a client
+	// cannot tell "no billing account" from "an account with nothing billed"
+	// without it. Always emitted (false for a lazy owner, never omitted).
+	HasBillingAccount bool `json:"has_billing_account"`
+
 	// Plan is the v1 plan stub (see AccountPlan — billing-engine consts, the
 	// single source of truth replacing api-platform's hardcode).
 	Plan AccountPlan `json:"plan"`
@@ -918,8 +925,18 @@ type SetMetricDefinitionsRequest struct {
 }
 
 // SetMetricDefinitionsResponse reports how many declarations were synced.
+//
+// UnpricedMetrics is the publish-time diagnostic of billing-engine#121: the
+// sorted names of every declared metric that carries NO price (priced=false).
+// The sync still succeeds — metered-but-unpriced is a legal declaration — but
+// usage on such a metric bills 0 unless an event resolves a price some other
+// way (a per-model metric_model_prices row for the event's model), and the
+// rollup then warns per (module, metric, module_version). Always present, an
+// empty list when every declared metric is priced. A deliberate price of 0
+// (priced=true, unit_price_micros=0) is priced and is NOT listed.
 type SetMetricDefinitionsResponse struct {
-	Synced int `json:"synced"`
+	Synced          int      `json:"synced"`
+	UnpricedMetrics []string `json:"unpriced_metrics"`
 }
 
 // MetricVersionPriceDef is one (metric, module_version) price snapshot in a

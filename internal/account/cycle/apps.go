@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 )
 
@@ -390,6 +391,15 @@ func (s *Service) fundedOwnerAccount(ctx context.Context, ownerUserID, ownerOrgI
 		}
 		accountID = id
 	} else {
+		// PORG (platformfunded) is tested FIRST, whatever account rows exist
+		// for the org (a card-less one included): the app registers UNBILLED
+		// (account_id NULL, a shape no charge leg picks up) and no account,
+		// card or charge is opened. An org outside PORG takes the ordinary
+		// path below, unchanged.
+		if s.platformOrgs.Funded(ownerOrgID) {
+			platformfunded.Audit(ctx, platformfunded.GateRegisterApp, ownerOrgID)
+			return uuid.Nil, nil
+		}
 		// Org leg: ResolveOrgFundedAccount already gates designation existence
 		// AND activation ("the pointer never flips to an unfunded account").
 		id, funded, err := s.store.ResolveOrgFundedAccount(ctx, ownerOrgID)

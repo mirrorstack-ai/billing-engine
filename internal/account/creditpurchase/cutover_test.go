@@ -197,6 +197,33 @@ func TestAnInFlightPaidPurchaseStillSettlesWhileArmed(t *testing.T) {
 		"a charge already collected at the provider was also sealed as an intent")
 }
 
+// 🔴 ...and it must finish while UNARMED too, which is production's exact
+// shape: intentcutover.StandardCreditPurchase installs no proposer unless
+// BILLING_CREDIT_PURCHASE_INTENT_CUTOVER is set. The unarmed refusal is for a
+// fresh purchase only; a paid invoice already at the provider is money that
+// moved, and refusing it would strand the customer's payment outside the wallet.
+func TestAnInFlightPaidPurchaseStillSettlesWhileUnarmed(t *testing.T) {
+	attempt := testAttempt("pending")
+	invoice := exactInvoice(attempt, "paid")
+	store := &fakeStore{attempt: attempt}
+	settler := &fakeSettler{store: store}
+	sc := &fakeStripe{
+		invoice:  invoice,
+		items:    []billingstripe.InvoiceItem{exactItem(attempt)},
+		payments: []billingstripe.InvoicePaymentProof{exactPayment(attempt, invoice)},
+	}
+	e := NewExecutor(store, settler, sc)
+	require.False(t, e.IntentProposerArmed(), "the test is not exercising the unarmed shape")
+
+	result, err := e.Resume(context.Background(), attempt)
+
+	require.NoError(t, err, "an unarmed executor refused a purchase the customer already paid")
+	require.True(t, result.Settlement.Transitioned,
+		"a paid in-flight charge was not settled while unarmed; the customer paid and the wallet did not move")
+	require.Equal(t, 1, settler.calls)
+	require.Zero(t, sc.createInvoiceCalls, "settling an in-flight purchase created a second invoice")
+}
+
 // A failed proposal must not fall back to charging. The customer is waiting,
 // so the temptation to "just collect it" is real, and taking it would mean a
 // charge with no sealed document behind it.

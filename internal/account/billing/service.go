@@ -11,6 +11,7 @@ import (
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/creditrecovery"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/eligibility"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 	billingstripe "github.com/mirrorstack-ai/billing-engine/internal/shared/stripe"
 )
 
@@ -22,6 +23,8 @@ type Service struct {
 	stripe        billingstripe.Client
 	returnURL     string
 	walletEnabled bool
+	platformOrgs  platformfunded.Set     // PORG; the zero set is empty
+	platformUsers platformfunded.UserSet // PUSR; the zero set is empty
 	// creditAccess is the account-scoped rollout mutation gate. Production
 	// roots install it from the API controller before any public credit RPC can
 	// name a wallet object. A nil selector preserves the component-test
@@ -43,6 +46,23 @@ type Service struct {
 // billing page); elements mode requires it.
 func NewService(store Store, stripe billingstripe.Client, returnURL string) *Service {
 	return &Service{store: store, stripe: stripe, returnURL: returnURL}
+}
+
+// WithPlatformOrgs installs PORG (internal/account/platformfunded). The default
+// empty set changes nothing; GetServiceStatus consults it FIRST for an org, so a
+// PORG org is never blocked, whatever account rows exist for it.
+func (s *Service) WithPlatformOrgs(set platformfunded.Set) *Service {
+	s.platformOrgs = set
+	return s
+}
+
+// WithPlatformUsers installs PUSR (internal/account/platformfunded, #387). The
+// default empty set changes nothing; GetServiceStatus consults it FIRST for a
+// user, so a PUSR user is never blocked, whatever account rows exist for it.
+// No other gate on this Service reads it.
+func (s *Service) WithPlatformUsers(set platformfunded.UserSet) *Service {
+	s.platformUsers = set
+	return s
 }
 
 // WithCreditWallet enables access to the migration-048 credit-wallet schema.
@@ -450,6 +470,22 @@ func (s *Service) backfillCardCountries(ctx context.Context, methods []PaymentMe
 func (s *Service) GetServiceStatus(ctx context.Context, req GetServiceStatusRequest) (*GetServiceStatusResponse, error) {
 	if err := validateOwner(req.UserID, req.OrgID); err != nil {
 		return nil, err
+	}
+
+	// PORG (platformfunded) is tested FIRST: the platform carries this org's
+	// funding, so the card, funding and delinquency signals of whatever account
+	// rows exist for it (a card-less one included) never block it. An org
+	// outside PORG takes the ordinary path below, unchanged.
+	if req.OrgID != uuid.Nil && s.platformOrgs.Funded(req.OrgID) {
+		platformfunded.Audit(ctx, platformfunded.GateServiceState, req.OrgID)
+		return serviceStatusResponse(eligibility.Verdict{Reason: eligibility.ReasonEligible}), nil
+	}
+	// PUSR (#387), the same rule for a user (owner is a user XOR an org): a
+	// listed user is eligible before any account lookup; every other user
+	// takes the ordinary path below, unchanged.
+	if req.UserID != uuid.Nil && s.platformUsers.Funded(req.UserID) {
+		platformfunded.AuditUser(ctx, platformfunded.GateServiceState, req.UserID)
+		return serviceStatusResponse(eligibility.Verdict{Reason: eligibility.ReasonEligible}), nil
 	}
 
 	var accountID uuid.UUID

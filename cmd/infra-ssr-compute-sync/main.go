@@ -54,10 +54,11 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/google/uuid"
 
-	"github.com/mirrorstack-ai/billing-engine/internal/account/autotopup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/standing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 	"github.com/mirrorstack-ai/billing-engine/internal/shared/awslambdainv"
@@ -142,7 +143,7 @@ func buildDeps() (*usage.Service, lambdaLister, metricsQuerier, idleChecker) {
 			}
 			coordinator = credit.NewCoordinator(counter, standingStore, svc, nil)
 			stripeKey := config.MustEnv("STRIPE_SECRET_KEY")
-			autoTopUpExecutor := autotopup.NewStandardExecutor(pool, stripeKey).WithSettlementObserver(coordinator)
+			autoTopUpExecutor := intentcutover.MustStandardAutoTopUp(pool, stripeKey).WithSettlementObserver(coordinator)
 			coordinator.WithAutoTopUpTrigger(credit.AutoTopUpTriggerFunc(
 				func(ctx context.Context, accountID uuid.UUID, projectedChargeMicros int64) (credit.AutoTopUpTriggerResult, error) {
 					result, err := autoTopUpExecutor.Trigger(ctx, accountID, projectedChargeMicros)
@@ -155,6 +156,8 @@ func buildDeps() (*usage.Service, lambdaLister, metricsQuerier, idleChecker) {
 			))
 
 			status := billing.NewService(standingStore, nil, "").
+				WithPlatformOrgs(platformfunded.FromProcessEnv()).
+				WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 				WithCreditWallet(true).
 				WithCreditAccess(creditAccess).
 				WithCreditCoordinator(rollout.NewGate(controller, shadow, coordinator), coordinator)
