@@ -66,10 +66,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/uuid"
 
-	"github.com/mirrorstack-ai/billing-engine/internal/account/autotopup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/standing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 	"github.com/mirrorstack-ai/billing-engine/internal/shared/config"
@@ -193,7 +194,7 @@ func buildUsageService() *usage.Service {
 			}
 			coordinator = credit.NewCoordinator(counter, standingStore, svc, nil)
 			stripeKey := config.MustEnv("STRIPE_SECRET_KEY")
-			autoTopUpExecutor := autotopup.NewStandardExecutor(pool, stripeKey).WithSettlementObserver(coordinator)
+			autoTopUpExecutor := intentcutover.MustStandardAutoTopUp(pool, stripeKey).WithSettlementObserver(coordinator)
 			coordinator.WithAutoTopUpTrigger(credit.AutoTopUpTriggerFunc(
 				func(ctx context.Context, accountID uuid.UUID, projectedChargeMicros int64) (credit.AutoTopUpTriggerResult, error) {
 					result, err := autoTopUpExecutor.Trigger(ctx, accountID, projectedChargeMicros)
@@ -206,6 +207,8 @@ func buildUsageService() *usage.Service {
 			))
 
 			status := billing.NewService(standingStore, nil, "").
+				WithPlatformOrgs(platformfunded.FromProcessEnv()).
+				WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 				WithCreditWallet(true).
 				WithCreditAccess(creditAccess).
 				WithCreditCoordinator(rollout.NewGate(controller, shadow, coordinator), coordinator)
@@ -250,7 +253,8 @@ func handler(svc *usage.Service, lister objectLister, bucket string) func(contex
 func logResult(ctx context.Context, msg string, res syncResult) {
 	slog.InfoContext(ctx, msg,
 		"samples", res.Samples, "prefixes", res.Prefixes, "recorded", res.Recorded,
-		"deduped", res.Deduped, "skipped", res.Skipped, "row_errors", res.RowErrors,
+		"deduped", res.Deduped, "skipped_not_module", res.SkippedNotModule,
+		"skipped_malformed", res.SkippedMalformed, "row_errors", res.RowErrors,
 		"failed", res.Failed)
 }
 

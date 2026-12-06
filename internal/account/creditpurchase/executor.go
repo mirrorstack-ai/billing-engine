@@ -2,6 +2,7 @@ package creditpurchase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -59,8 +60,8 @@ func NewExecutor(store Store, settler Settler, stripe StripeClient) *Executor {
 // 🔴 IT IS NO LONGER OPTIONAL. The legacy collector is deleted, so an executor
 // without a proposer cannot start a purchase at all — Resume refuses a fresh
 // one rather than charging it. The seam stays a setter only because the
-// constructor is called from three binaries this change may not touch; those
-// call sites are what must be wired next.
+// constructor is called from more than one binary. account-api arms it through
+// intentcutover.StandardCreditPurchase, on its own flag and never by default.
 //
 // 🔴 ARMING THIS CHANGES A CUSTOMER-FACING CONTRACT, which is why it is the
 // last leg to be routed and why it took an owner decision rather than an
@@ -76,9 +77,23 @@ func NewExecutor(store Store, settler Settler, stripe StripeClient) *Executor {
 // Arming it against the old front end leaves a customer on a page waiting for
 // a secret that will never arrive.
 func (e *Executor) WithIntentProposer(p chargeProposer) *Executor {
+	if p == nil {
+		// Same guard as autotopup: a nil proposer is a wiring bug, so it
+		// fails at startup rather than at a customer's first purchase.
+		panic("creditpurchase.Executor.WithIntentProposer: proposer must not be nil")
+	}
 	e.proposer = p
 	return e
 }
+
+// ErrProposerUnarmed is what Resume returns for a fresh purchase on an
+// executor with no proposer: the legacy collector is deleted, so there is no
+// other path. billing.StartCreditPurchase checks IntentProposerArmed and
+// refuses BEFORE writing a ledger row; this error is the backstop for a row
+// written before that check existed.
+var ErrProposerUnarmed = errors.New(
+	"this leg no longer charges and no intent proposer is installed",
+)
 
 // IntentProposerArmed reports whether the seam is attached, so a deployment
 // test can prove the wiring rather than a comment asserting it.
@@ -148,9 +163,9 @@ func (e *Executor) Resume(ctx context.Context, supplied Attempt) (Result, error)
 	// would strand exactly the charge the guard above exists to protect.
 	if e.proposer == nil {
 		return Result{Attempt: attempt}, fmt.Errorf(
-			"manual credit purchase %s cannot proceed: this leg no longer charges "+
-				"and no intent proposer is installed",
+			"manual credit purchase %s cannot proceed: %w",
 			attempt.ID,
+			ErrProposerUnarmed,
 		)
 	}
 	return e.proposePurchase(ctx, attempt)

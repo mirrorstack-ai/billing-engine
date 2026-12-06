@@ -59,6 +59,13 @@ func (e *Executor) WithIntentProposer(p chargeProposer) *Executor {
 	return e
 }
 
+// IntentProposerArmed reports whether a real proposer is installed, so a
+// deployment test can prove the wiring rather than a comment asserting it.
+func (e *Executor) IntentProposerArmed() bool {
+	_, unarmed := e.proposer.(unarmedProposer)
+	return e.proposer != nil && !unarmed
+}
+
 // ErrProposerUnarmed is what this leg does instead of collecting when no
 // proposer has been installed.
 //
@@ -98,8 +105,9 @@ func (unarmedProposer) Propose(context.Context, proposer.Charge) (intent.ChargeI
 // 🔴 This constructor installs NO proposer, and since the legacy collector
 // was deleted that is a leg which refuses every trigger (ErrProposerUnarmed)
 // rather than one that quietly charges a card. Wiring a real proposer is the
-// deployment's job; cmd/billing-cycle's withIntentCutover is the pattern,
-// including its refusal to start without evidence signing material.
+// deployment's job, and every binary does it through ONE call:
+// intentcutover.StandardAutoTopUp, armed only by its own flag on top of the
+// cutover's, and refusing to start without evidence signing material.
 func NewStandardExecutor(pool *pgxpool.Pool, stripeKey string) *Executor {
 	return NewExecutor(
 		NewStore(pool),

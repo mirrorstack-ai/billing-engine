@@ -41,17 +41,15 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"github.com/mirrorstack-ai/billing-engine/internal/account/autotopup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/budget"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/capabilities"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
-	"github.com/mirrorstack-ai/billing-engine/internal/account/creditledger"
-	"github.com/mirrorstack-ai/billing-engine/internal/account/creditpurchase"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/creditrecovery"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/cycle"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/standing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 	"github.com/mirrorstack-ai/billing-engine/internal/shared/auth"
@@ -85,6 +83,9 @@ type dispatcher struct {
 	usageSvc  *usage.Service
 	budgetSvc *budget.Service
 	cycleSvc  *cycle.Service
+	// stripeMode is capabilities.StripeModeOf of the provider credential,
+	// computed once at startup so Capabilities never holds the key itself.
+	stripeMode string
 }
 
 func (d *dispatcher) dispatch(ctx context.Context, action string, requestPayload json.RawMessage) (any, error) {
@@ -98,7 +99,9 @@ func (d *dispatcher) dispatch(ctx context.Context, action string, requestPayload
 	// account context — it is a statement about the build, not about a
 	// customer.
 	case "Capabilities":
-		return capabilities.Current(), nil
+		report := capabilities.Current()
+		report.StripeMode = d.stripeMode
+		return report, nil
 
 	case "Ensure":
 		var req billing.EnsureRequest
@@ -387,6 +390,13 @@ func (d *dispatcher) dispatch(ctx context.Context, action string, requestPayload
 		}
 		return d.cycleSvc.SetAppPlan(ctx, req)
 
+	case "QuoteChange":
+		var req cycle.QuoteChangeRequest
+		if err := json.Unmarshal(requestPayload, &req); err != nil {
+			return nil, billing.InvalidInput("malformed request payload: " + err.Error())
+		}
+		return d.cycleSvc.QuoteChange(ctx, req)
+
 	case "RegisterDomain":
 		var req cycle.RegisterDomainRequest
 		if err := json.Unmarshal(requestPayload, &req); err != nil {
@@ -573,18 +583,20 @@ func buildDispatcher() *dispatcher {
 
 	store := billing.NewStore(pool)
 	stripeClient := billingstripe.NewClient(stripeKey)
-	manualCreditPurchases := creditpurchase.NewExecutor(
-		creditpurchase.NewStore(pool),
-		creditledger.NewStore(pool),
-		billingstripe.NewCreditPurchaseClient(stripeKey),
-	)
-	autoTopUpExecutor := autotopup.NewStandardExecutor(pool, stripeKey)
+	// The two wallet-funding legs arm on their own flags, never by default and
+	// never through intentcutover.Env alone (core-v2#2086 BILL-2). Unarmed, a
+	// fresh purchase is refused before anything is written and auto top-up
+	// refuses its trigger, as before.
+	manualCreditPurchases := intentcutover.MustStandardCreditPurchase(pool, stripeKey)
+	autoTopUpExecutor := intentcutover.MustStandardAutoTopUp(pool, stripeKey)
 	recoveryCapability := creditrecovery.NewRuntimeCapability(
 		func(ctx context.Context) (bool, error) {
 			return config.CreditRecoverySchemaReady(ctx, pool)
 		},
 	)
 	svc := billing.NewService(store, stripeClient, returnURL).
+		WithPlatformOrgs(platformfunded.FromProcessEnv()).
+		WithPlatformUsers(platformfunded.UsersFromProcessEnv()).
 		WithCreditWallet(walletEnabled).
 		WithCreditAccess(creditAccess).
 		WithCreditPurchaseExecutor(creditrecovery.GuardManualPurchaseExecutor(
@@ -688,6 +700,7 @@ func buildDispatcher() *dispatcher {
 	// spine (usage.Service.GetAccountBill) — one audited pricing path, no
 	// second rollup — so the cycle Service borrows the usage Service here.
 	cycleSvc := cycle.NewService(cycle.NewStore(pool), stripeClient).
+		WithPlatformOrgs(platformfunded.FromProcessEnv()).
 		WithAccountBill(usageSvc).
 		WithCreditWallet(walletEnabled).
 		WithCreditRollout(controller)
@@ -712,7 +725,8 @@ func buildDispatcher() *dispatcher {
 			"env", intentcutover.Env, "needs", intentcutover.Armed)
 	}
 
-	return &dispatcher{svc: svc, usageSvc: usageSvc, budgetSvc: budgetSvc, cycleSvc: cycleSvc}
+	return &dispatcher{svc: svc, usageSvc: usageSvc, budgetSvc: budgetSvc, cycleSvc: cycleSvc,
+		stripeMode: capabilities.StripeModeOf(stripeKey)}
 }
 
 func buildRouter(d *dispatcher) *chi.Mux {
@@ -826,6 +840,11 @@ func buildRouter(d *dispatcher) *chi.Mux {
 		// endpoint. Same group, same wrapper, same envelope as the mirror RPCs.
 		r.Post("/v1/billing.GetAppPlan", makeHTTPHandler(d, "GetAppPlan"))
 		r.Post("/v1/billing.SetAppPlan", makeHTTPHandler(d, "SetAppPlan"))
+		// QuoteChange (billing-engine#255) prices a sequence of hypothetical
+		// plan steps read-only — no write, no accounts row created — so
+		// api-platform can show a price before the owner commits to any of
+		// RegisterApp / SyncAppModules / SetAppPlan. Same group, same wrapper.
+		r.Post("/v1/billing.QuoteChange", makeHTTPHandler(d, "QuoteChange"))
 		// TransferApp moves an app's billing account to another owner. Same
 		// group, same wrapper, therefore the SAME auth and the same
 		// {ok, response|error} envelope as RegisterApp — api-platform's client
