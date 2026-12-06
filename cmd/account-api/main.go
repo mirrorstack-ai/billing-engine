@@ -41,14 +41,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"github.com/mirrorstack-ai/billing-engine/internal/account/autotopup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/budget"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/capabilities"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
-	"github.com/mirrorstack-ai/billing-engine/internal/account/creditledger"
-	"github.com/mirrorstack-ai/billing-engine/internal/account/creditpurchase"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/creditrecovery"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/cycle"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
@@ -586,12 +583,12 @@ func buildDispatcher() *dispatcher {
 
 	store := billing.NewStore(pool)
 	stripeClient := billingstripe.NewClient(stripeKey)
-	manualCreditPurchases := creditpurchase.NewExecutor(
-		creditpurchase.NewStore(pool),
-		creditledger.NewStore(pool),
-		billingstripe.NewCreditPurchaseClient(stripeKey),
-	)
-	autoTopUpExecutor := autotopup.NewStandardExecutor(pool, stripeKey)
+	// The two wallet-funding legs arm on their own flags, never by default and
+	// never through intentcutover.Env alone (core-v2#2086 BILL-2). Unarmed, a
+	// fresh purchase is refused before anything is written and auto top-up
+	// refuses its trigger, as before.
+	manualCreditPurchases := intentcutover.MustStandardCreditPurchase(pool, stripeKey)
+	autoTopUpExecutor := intentcutover.MustStandardAutoTopUp(pool, stripeKey)
 	recoveryCapability := creditrecovery.NewRuntimeCapability(
 		func(ctx context.Context) (bool, error) {
 			return config.CreditRecoverySchemaReady(ctx, pool)

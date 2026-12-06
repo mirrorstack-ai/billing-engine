@@ -39,6 +39,8 @@ func (f *fakeRecoveryExecutor) Resume(
 	return creditpurchase.Result{}, nil
 }
 
+func (f *fakeRecoveryExecutor) IntentProposerArmed() bool { return true }
+
 func (f *fakeRecoveryExecutor) ReconcileWebhookPaid(
 	context.Context,
 	string,

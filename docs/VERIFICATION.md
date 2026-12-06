@@ -217,10 +217,10 @@ Every signed statement must carry an algorithm, key id, issuer, audience,
 environment, schema, signature domain, payload digest, validity interval and
 checkpoint — the `Statement` shape in `internal/shared/signing/signing.go`.
 
-🔴 **You will not receive one.** Two binaries construct a signer and an evidence
-recorder — `cmd/intent-executor/main.go:77` and `cmd/billing-cycle/main.go:459`,
-the latter only when `BILLING_CYCLE_INTENT_CUTOVER` arms the proposer
-(`:426-435`). What they write goes to `ms_billing.evidence_records`, and that
+🔴 **You will not receive one.** `cmd/intent-executor/main.go:77` constructs a
+signer and an evidence recorder, and so does every binary that arms the
+proposer — only when `BILLING_CYCLE_INTENT_CUTOVER` arms it, through the one
+contract in `internal/account/intentcutover` (`Arm`). What they write goes to `ms_billing.evidence_records`, and that
 table has exactly one writer (`internal/intent/store/evidence.go:56`) and **no
 reader anywhere in the tree** outside tests and a privilege probe
 (`cmd/intent-shadow/grants.go:97`). A pinned root with nothing to verify is a
