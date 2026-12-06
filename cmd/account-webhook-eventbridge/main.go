@@ -36,13 +36,13 @@ import (
 	"github.com/google/uuid"
 	stripego "github.com/stripe/stripe-go/v85"
 
-	"github.com/mirrorstack-ai/billing-engine/internal/account/autotopup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/creditledger"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/creditpurchase"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/creditrecovery"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/platformfunded"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/standing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
@@ -84,7 +84,7 @@ func buildRouter() *webhook.Router {
 	verifier := billingstripe.NewVerifier(webhookSecret)
 	store := webhook.NewStore(pool)
 	charges := billingstripe.NewClient(stripeKey)
-	autoTopUpExecutor := autotopup.NewStandardExecutor(pool, stripeKey)
+	autoTopUpExecutor := intentcutover.MustStandardAutoTopUp(pool, stripeKey)
 	manualPurchaseExecutor := creditpurchase.NewExecutor(
 		creditpurchase.NewStore(pool),
 		creditledger.NewStore(pool),

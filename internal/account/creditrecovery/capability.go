@@ -106,6 +106,9 @@ func (g *guardedAutoTopUpRecovery) Recover(
 // billing service. *creditpurchase.Executor satisfies it.
 type ManualPurchaseExecutor interface {
 	Resume(context.Context, creditpurchase.Attempt) (creditpurchase.Result, error)
+	// IntentProposerArmed lets the service refuse a fresh purchase before it
+	// writes a ledger row the executor would then refuse to move.
+	IntentProposerArmed() bool
 }
 
 type guardedManualPurchaseExecutor struct {
@@ -133,6 +136,12 @@ func (g *guardedManualPurchaseExecutor) Resume(
 		return creditpurchase.Result{}, err
 	}
 	return g.inner.Resume(ctx, attempt)
+}
+
+// IntentProposerArmed forwards to the executor: the guard adds a runtime
+// capability check, never arming.
+func (g *guardedManualPurchaseExecutor) IntentProposerArmed() bool {
+	return g.inner.IntentProposerArmed()
 }
 
 // WebhookReconciler is the shared paid/failure surface implemented by both

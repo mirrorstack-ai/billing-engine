@@ -50,7 +50,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/mirrorstack-ai/billing-engine/internal/account/autotopup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/budget"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
@@ -356,7 +355,7 @@ func buildService() *cycle.Service {
 				rollout.ReadOnlySelectedAccess(controller),
 			))
 			coordinator := credit.NewCoordinator(counter, standingStore, projection, nil)
-			autoTopUpExecutor := autotopup.NewStandardExecutor(pool, stripeKey).WithSettlementObserver(coordinator)
+			autoTopUpExecutor := intentcutover.MustStandardAutoTopUp(pool, stripeKey).WithSettlementObserver(coordinator)
 			coordinator.WithAutoTopUpTrigger(credit.AutoTopUpTriggerFunc(
 				func(ctx context.Context, accountID uuid.UUID, projectedChargeMicros int64) (credit.AutoTopUpTriggerResult, error) {
 					result, err := autoTopUpExecutor.Trigger(ctx, accountID, projectedChargeMicros)

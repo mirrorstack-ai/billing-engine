@@ -18,8 +18,11 @@ Two honest headlines before anything else:
   (`internal/account/cycle/boundary_charges.go` `proposeBoundary`,
   `internal/account/cycle/overage.go` `proposeModuleOverage`,
   `internal/account/autotopup/executor.go` `proposeAutoTopUp`,
-  `internal/account/creditpurchase/executor.go` `proposePurchase`). The one
-  binary that can collect, `cmd/intent-executor`, refuses to start — see
+  `internal/account/creditpurchase/executor.go` `proposePurchase`). The
+  two wallet-funding legs propose only when their own flags arm them on top
+  of the cutover (`internal/account/intentcutover/legs.go`); unarmed, which is
+  the default, a fresh credit purchase is refused before anything is written
+  and an auto top-up trigger is refused. The one binary that can collect, `cmd/intent-executor`, refuses to start — see
   below. What still moves money are two crash-recovery paths that finish a
   charge an earlier run had already put in front of Stripe
   (`internal/architecture/allowlist.go`, the `COLLECT:` entries).
