@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -24,11 +25,29 @@ import (
 // paths reach this executor, so a missed site is not a cosmetic inconsistency,
 // it is a path that still collects after the leg is believed cut over.
 //
-// This test fails if a seventh appears, or if one of the six drifts back to
+// The hang point is now intentcutover.MustStandardAutoTopUp (and
+// MustStandardCreditPurchase for the purchase leg): that is where a leg's own
+// flag arms it. A binary that calls the bare constructor instead builds an
+// executor no configuration can arm — the BILL-2 defect, core-v2#2086 — so
+// the bare constructors are banned in cmd/ too, not only the old NewExecutor.
+//
+// This test fails if a seventh site appears, or if one drifts back to
 // building its own.
 func TestAutoTopUpIsInstalledThroughOneConstructor(t *testing.T) {
-	var offenders []string
+	banned := map[string]map[string]bool{
+		"autotopup":      {"NewExecutor": true, "NewStandardExecutor": true},
+		"creditpurchase": {"NewExecutor": true},
+	}
+	// The one bare purchase executor allowed in cmd/: the Stripe event
+	// consumer only reconciles webhooks for purchases already at the provider
+	// (creditrecovery.GuardWebhookReconciler). It never starts a purchase, so
+	// there is nothing to arm. An entry not seen below fails the test, so the
+	// exception cannot outlive the call it excuses.
+	allowed := map[string]bool{
+		"cmd/account-webhook-eventbridge/main.go creditpurchase.NewExecutor": false,
+	}
 
+	var offenders []string
 	err := filepath.Walk("../../cmd", func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -36,6 +55,7 @@ func TestAutoTopUpIsInstalledThroughOneConstructor(t *testing.T) {
 		if info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
+		rel := strings.TrimPrefix(filepath.ToSlash(path), "../../")
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, path, nil, 0)
 		if err != nil {
@@ -51,11 +71,15 @@ func TestAutoTopUpIsInstalledThroughOneConstructor(t *testing.T) {
 				return true
 			}
 			pkg, ok := sel.X.(*ast.Ident)
-			if !ok || pkg.Name != "autotopup" || sel.Sel.Name != "NewExecutor" {
+			if !ok || !banned[pkg.Name][sel.Sel.Name] {
 				return true
 			}
-			offenders = append(offenders,
-				filepath.ToSlash(path)+":"+fset.Position(call.Pos()).String())
+			key := rel + " " + pkg.Name + "." + sel.Sel.Name
+			if _, ok := allowed[key]; ok {
+				allowed[key] = true
+				return true
+			}
+			offenders = append(offenders, fset.Position(call.Pos()).String()+" "+pkg.Name+"."+sel.Sel.Name)
 			return true
 		})
 		return nil
@@ -65,10 +89,22 @@ func TestAutoTopUpIsInstalledThroughOneConstructor(t *testing.T) {
 	}
 
 	if len(offenders) > 0 {
-		t.Fatalf("a binary builds its own auto-top-up executor instead of using "+
-			"autotopup.NewStandardExecutor:\n  %s\n\n"+
+		t.Fatalf("a binary builds its own wallet-funding executor instead of using "+
+			"intentcutover.MustStandardAutoTopUp / MustStandardCreditPurchase:\n  %s\n\n"+
 			"Every installation site is a place the intent cutover has to find. Four "+
-			"ordinary read and ingest paths reach this executor, so a missed site is a "+
-			"path that still collects.", strings.Join(offenders, "\n  "))
+			"ordinary read and ingest paths reach the auto top-up executor, so a missed "+
+			"site is a path no flag can arm.", strings.Join(offenders, "\n  "))
+	}
+
+	var stale []string
+	for key, seen := range allowed {
+		if !seen {
+			stale = append(stale, key)
+		}
+	}
+	sort.Strings(stale)
+	if len(stale) > 0 {
+		t.Fatalf("an allowed bare constructor call is gone; delete its entry:\n  %s",
+			strings.Join(stale, "\n  "))
 	}
 }

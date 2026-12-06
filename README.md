@@ -13,16 +13,18 @@ it is the inventory of what can be checked from outside, and what cannot.
 
 Two honest headlines before anything else:
 
-- **No new charge can be collected by this service today.** Every billing leg
-  now derives a charge and seals it as a proposal instead of collecting it
+- **No new charge can be collected by this service today.** No billing leg
+  collects. The cycle legs derive a charge and seal it as a proposal instead
   (`internal/account/cycle/boundary_charges.go` `proposeBoundary`,
-  `internal/account/cycle/overage.go` `proposeModuleOverage`,
-  `internal/account/autotopup/executor.go` `proposeAutoTopUp`,
-  `internal/account/creditpurchase/executor.go` `proposePurchase`). The
-  two wallet-funding legs propose only when their own flags arm them on top
-  of the cutover (`internal/account/intentcutover/legs.go`); unarmed, which is
-  the default, a fresh credit purchase is refused before anything is written
-  and an auto top-up trigger is refused. The one binary that can collect, `cmd/intent-executor`, refuses to start — see
+  `internal/account/cycle/overage.go` `proposeModuleOverage`). The two
+  wallet-funding legs do the same
+  (`internal/account/autotopup/executor.go` `proposeAutoTopUp`,
+  `internal/account/creditpurchase/executor.go` `proposePurchase`) only when
+  their own flags arm them on top of the cutover
+  (`internal/account/intentcutover/legs.go`); unarmed, which is the default,
+  a fresh credit purchase is refused before anything is written and an auto
+  top-up trigger is refused. The one binary that can collect,
+  `cmd/intent-executor`, refuses to start — see
   below. What still moves money are two crash-recovery paths that finish a
   charge an earlier run had already put in front of Stripe
   (`internal/architecture/allowlist.go`, the `COLLECT:` entries).

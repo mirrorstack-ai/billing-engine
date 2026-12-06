@@ -31,6 +31,14 @@ import (
 // A leg flag takes the same literal as Env and only means something when Env
 // is armed as well: the leg proposes through the proposer Env builds. A leg
 // flag set without Env refuses to start rather than quietly staying unarmed.
+//
+// 🔴 Where a leg flag may go (mirrorstack-infra stacks/billing.go): set it only
+// on a function that also carries Env and the evidence signing key —
+// accountAPIEnv, the clone account-api gets, and the cycle worker's env. NEVER
+// put it in the shared apiEnv. billing-webhook-eventbridge reads apiEnv and
+// builds its auto top-up executor through MustStandardAutoTopUp, so a leg flag
+// there without Env and the key makes the Stripe event consumer refuse to
+// start: Stripe events stop arriving, not just top-ups.
 const (
 	CreditPurchaseEnv = "BILLING_CREDIT_PURCHASE_INTENT_CUTOVER"
 	AutoTopUpEnv      = "BILLING_AUTO_TOPUP_INTENT_CUTOVER"
@@ -117,7 +125,7 @@ func MustStandardAutoTopUp(pool *pgxpool.Pool, stripeKey string) *autotopup.Exec
 		refuseToStart(AutoTopUpEnv, err)
 	}
 	if exec.IntentProposerArmed() {
-		slog.Warn("INTENT CUTOVER LEG ARMED — auto top-up seals intents instead of charging; nothing collects them yet",
+		slog.Warn("INTENT CUTOVER LEG ARMED — auto top-up seals intents instead of charging; a wallet refills only when cmd/intent-executor collects them",
 			"env", AutoTopUpEnv, "cutover_env", Env)
 	}
 	return exec

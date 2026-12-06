@@ -77,6 +77,11 @@ func NewExecutor(store Store, settler Settler, stripe StripeClient) *Executor {
 // Arming it against the old front end leaves a customer on a page waiting for
 // a secret that will never arrive.
 func (e *Executor) WithIntentProposer(p chargeProposer) *Executor {
+	if p == nil {
+		// Same guard as autotopup: a nil proposer is a wiring bug, so it
+		// fails at startup rather than at a customer's first purchase.
+		panic("creditpurchase.Executor.WithIntentProposer: proposer must not be nil")
+	}
 	e.proposer = p
 	return e
 }
