@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,6 +263,7 @@ type runStore struct {
 	accounts   []cycle.AccountAnchor
 	failClose  uuid.UUID // this account's close stops at its first step
 	failList   error
+	cardless   []uuid.UUID
 	failCards  error // the list of card-less accounts
 	raws       []cycle.RawAggregate
 	price      int64
@@ -274,7 +276,7 @@ func (s runStore) ActivatedAccounts(context.Context) ([]cycle.AccountAnchor, err
 }
 
 func (s runStore) UnactivatedAccountsWithUsage(context.Context, time.Time, time.Time) ([]uuid.UUID, error) {
-	return nil, s.failCards
+	return s.cardless, s.failCards
 }
 
 func (s runStore) LatestClosedPeriodEnd(context.Context, uuid.UUID) (time.Time, bool, error) {
@@ -391,6 +393,30 @@ func TestRunCycle_AnUnreadableAccountListIsInTheRunSummary(t *testing.T) {
 			fields := loggedSummary(t, &res)
 			require.EqualValues(t, 1, fields["list_failed"])
 			require.EqualValues(t, 0, fields["failed_accounts"], "no account is known, so none can be counted")
+		})
+	}
+}
+
+func TestRunCycle_ASetAsideLineIsInTheRunSummary(t *testing.T) {
+	at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	for name, store := range map[string]runStore{
+		"account with a card":    {accounts: []cycle.AccountAnchor{{ID: uuid.New(), ActivatedAt: at.AddDate(0, -3, 0)}}},
+		"account without a card": {cardless: []uuid.UUID{uuid.New()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store.raws = []cycle.RawAggregate{
+				{AppID: uuid.New(), ModuleID: uuid.New(), Metric: "broken", Kind: "sum", BillableQuantity: "1" + strings.Repeat("0", 300)},
+				{AppID: uuid.New(), ModuleID: uuid.New(), Metric: "orders.placed", Kind: "sum", BillableQuantity: "400"},
+			}
+			store.price = 50_000
+			store.charged = new(int64)
+			store.collection = cycle.AccountCollection{Mode: cycle.BillingModePrepaid} // ends the run after the rollup
+
+			res := runCycle(context.Background(), cycle.NewService(store, noStripe{}), at)
+			fields := loggedSummary(t, &res)
+			require.EqualValues(t, 1, fields["set_aside_lines"])
+			require.EqualValues(t, 0, fields["failed_accounts"])
+			require.EqualValues(t, 20_000_000, *store.charged, "the good line is billed in full")
 		})
 	}
 }

@@ -453,8 +453,8 @@ WHERE metric = $1 AND model = $2;
 -- money by the readers, never by writing a zero here.
 --
 -- A set_aside row (migration 099) is left untouched once its period's bill is
--- final: the run is invoiced, or its amount was handed to the intent proposer
--- and can no longer change (migration 083). A later correction of the event
+-- final: the run is invoiced, its amount is frozen (migration 035), or it was
+-- handed to the intent proposer (migration 083). A later correction of the event
 -- cannot reach that bill, so pricing the row again would only make it look
 -- billed. Until then a re-run prices it like any other row and clears the mark.
 -- name: UpsertUsageAggregate :exec
@@ -500,7 +500,8 @@ WHERE NOT (
           ON r.account_id = bp.account_id
          AND r.period_start = bp.period_start AND r.period_end = bp.period_end
         WHERE bp.id = usage_aggregates.period_id
-          AND (r.status IN ('invoiced', 'proposed') OR r.proposal_attempted_at IS NOT NULL)
+          AND (r.status IN ('invoiced', 'proposed') OR r.proposal_attempted_at IS NOT NULL
+               OR r.frozen_charge_cents IS NOT NULL)
     )
 );
 

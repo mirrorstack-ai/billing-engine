@@ -8,10 +8,23 @@
 -- what tells the two apart, for a person who looks at the bill later and for
 -- any query that lists the lines still waiting for a look:
 --
---   SELECT * FROM ms_billing.usage_aggregates WHERE set_aside;
+--   SELECT * FROM ms_billing.usage_aggregates WHERE set_aside AND NOT dev_served;
 --
--- The row keeps its measured billable_quantity and its unit_price_micros, so
--- what was not billed can be worked out from the row itself.
+-- (A dev_served line is a developer's tunnel test and is never charged, marked
+-- or not.)
+--
+-- The amount of such a line, in micros, once the right quantity is known:
+--
+--   quantity x unit_price_micros x customer_markup_num / customer_markup_den
+--
+-- and for kind = 'peak' also x active_seconds / (period_days x 86400). All but
+-- the right quantity are on the row.
+--
+-- When the period's bill is final, the line can only be charged by hand. The
+-- mark then stays: it says the line was not on the normal bill, not that it is
+-- still unpaid. So the hand-made invoice carries the row's id in its metadata as
+-- usage_line, and whoever charges a line searches the invoices for that id
+-- first. An id that is found is already charged.
 --
 -- 098 is taken by an open pull request (infra sync watermarks); gaps in the
 -- numbering are tolerated (migrations/billing/README.md).

@@ -625,8 +625,9 @@ func (r *cycleResult) failAccount(accountID uuid.UUID) {
 
 // summary is the run-summary log line's fields, one list for the Lambda and the
 // local run. Every field is always written, 0 included, so a log metric filter
-// can read it by name and a healthy run differs from a missing one. The fields
-// that need a person are failed_accounts, list_failed and set_aside_lines.
+// can read it by name and a healthy run differs from a missing one. The two an
+// alarm reads are failed, which covers failed_accounts and list_failed, and
+// set_aside_lines.
 func (r *cycleResult) summary() []any {
 	return []any{
 		"as_of", r.AsOf,

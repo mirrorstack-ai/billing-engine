@@ -86,21 +86,30 @@ func TestMigration099_ACorrectionAfterTheBillKeepsTheMark(t *testing.T) {
 	seedMetricDef(t, pool, mod, "broken", usage.KindSum, 1_000)
 
 	for _, tc := range []struct {
+		name   string
 		status cycle.BillingRunStatus
+		frozen bool
 		kept   bool
 	}{
-		{cycle.RunStatusInvoiced, true},
-		{cycle.RunStatusProposed, true},
-		{cycle.RunStatusSkippedPrepaid, false},
-		{cycle.RunStatusFailed, false},
+		{"invoiced", cycle.RunStatusInvoiced, false, true},
+		{"proposed", cycle.RunStatusProposed, false, true},
+		{"failed after its amount was frozen", cycle.RunStatusFailed, true, true},
+		{"failed before that", cycle.RunStatusFailed, false, false},
+		{"skipped", cycle.RunStatusSkippedPrepaid, false, false},
 	} {
-		t.Run(string(tc.status), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			acct := seedAccount(t, pool)
 			seedEvent(t, pool, acct, app, mod, "broken", usage.KindSum, 1e300, "2026-06-02T00:00:00Z")
 			_, err := svc.RollupPeriod(ctx, acct, start, end)
 			require.NoError(t, err)
 			runID, _, _, _, err := store.InsertBillingRun(ctx, acct, start, end)
 			require.NoError(t, err)
+			if tc.frozen {
+				installStandardPaymentMethod(t, pool, acct, "cus_set_aside_frozen")
+				_, claim, err := store.FreezeBillingRunCharge(ctx, runID, cycle.FrozenBoundaryCharge{Cents: 137, WithBase: true})
+				require.NoError(t, err)
+				require.Equal(t, cycle.StripeRailClaimed, claim)
+			}
 			require.NoError(t, store.MarkBillingRun(ctx, runID, tc.status, "", 0))
 
 			_, err = pool.Exec(ctx, `UPDATE ms_billing.usage_events SET value = 3 WHERE account_id = $1`, acct.String())
