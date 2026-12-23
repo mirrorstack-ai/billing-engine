@@ -45,6 +45,9 @@ func withCustomerPrices(lines []AppInfraUsage) []AppInfraUsage {
 	out := make([]AppInfraUsage, len(lines))
 	for i, l := range lines {
 		l.CustomerUnitPriceMicros = customerUnitPrice(l.UnitPriceMicros)
+		if l.BilledUnitPriceMicros != nil {
+			l.CustomerUnitPriceMicros = *l.BilledUnitPriceMicros
+		}
 		out[i] = l
 	}
 	return out
@@ -145,6 +148,13 @@ func (s *Service) priceModuleInfra(ctx context.Context, charged, devServed []App
 		for i, l := range lines {
 			l.CustomerUnitPriceMicros = customerUnitPrice(l.DefaultUnitPriceMicros)
 			l.ModuleCustomerUnitPriceMicros = customerUnitPricePtr(l.ModuleUnitPriceMicros)
+			switch {
+			case l.BilledUnitPriceMicros == nil:
+			case l.ModuleUnitPriceMicros != nil:
+				l.ModuleCustomerUnitPriceMicros = l.BilledUnitPriceMicros
+			default:
+				l.CustomerUnitPriceMicros = *l.BilledUnitPriceMicros
+			}
 			l.PriceSource = infraPriceSource(l.ModuleUnitPriceMicros, absorbsAll(l.ModuleID))
 			out[i] = l
 		}

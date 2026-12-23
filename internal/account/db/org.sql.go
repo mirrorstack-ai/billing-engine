@@ -307,7 +307,6 @@ WITH base_events AS (
     SELECT
         e.app_id, e.module_id, e.metric, e.aggregation_key, e.subject,
         COALESCE(e.model, '') AS model,
-        COALESCE(e.module_version, '') AS module_version,
         e.value
     FROM ms_billing.usage_events e
     WHERE e.account_id IS NULL
@@ -315,38 +314,45 @@ WITH base_events AS (
       AND e.app_id IN (SELECT app_id FROM ms_billing.apps WHERE owner_org_id = $1)
 ),
 billable_events AS (
-    SELECT app_id, module_id, metric, model, module_version, value AS billable_value
+    SELECT app_id, module_id, metric, model, value AS billable_value
     FROM base_events
     WHERE aggregation_key IS DISTINCT FROM 'subject'
     UNION ALL
     -- The same opaque subject may legitimately exist in multiple apps. Take
     -- its peak inside each authoritative app/meter/price scope, then let the
-    -- outer disclosure sum those independently billable app contributions.
+    -- outer disclosure sum those independently billable app contributions. A
+    -- user seen on several versions of a module is one user, as in the daily run.
     SELECT
-        app_id, module_id, metric, model, module_version,
+        app_id, module_id, metric, model,
         MAX(value)::numeric AS billable_value
     FROM base_events
     WHERE aggregation_key = 'subject'
-    GROUP BY app_id, module_id, metric, model, module_version, subject
+    GROUP BY app_id, module_id, metric, model, subject
 )
 SELECT COALESCE(SUM(
     CASE
         WHEN e.metric LIKE 'infra.%' OR e.metric LIKE 'platform.%'
-            THEN e.billable_value * COALESCE(md.unit_price_micros, 0) * 12 / 10
-        ELSE e.billable_value * COALESCE(md.unit_price_micros, 0)
+            THEN e.billable_value * COALESCE(mp.unit_price_micros, md.unit_price_micros, md_platform.unit_price_micros, 0) * 12 / 10
+        ELSE e.billable_value * COALESCE(mp.unit_price_micros, md.unit_price_micros, 0)
     END), 0)::numeric AS backlog_micros
 FROM billable_events e
+LEFT JOIN ms_billing.metric_model_prices mp
+    ON mp.metric = e.metric AND mp.model = e.model AND e.model <> ''
 LEFT JOIN ms_billing.metric_definitions md
     ON md.module_id = e.module_id AND md.metric = e.metric
+LEFT JOIN ms_billing.metric_definitions md_platform
+    ON md_platform.module_id = '00000000-0000-0000-0000-000000000000'
+   AND md_platform.metric = e.metric
 `
 
 // OrgUnbilledBacklogMicros estimates the org's pre-designation unbilled
 // backlog: every NULL-account event attributable to the org (through its
-// roster rows' owner_org_id), priced exactly like the live bill display
-// (AppBillLines' live branch: declared price ×1 for custom metrics, ×12/10
-// for reserved infra.*/platform.*). It is the DISCLOSURE estimate shown
-// before the sponsor confirms — the authoritative charge happens later,
-// through the normal rollup, once the sweep re-points the events.
+// roster rows' owner_org_id), priced in the order of the daily run
+// (cycle.MetricPriceMicros: the AI model's price, the module's own, the platform
+// default) — ×1 for custom metrics, ×12/10 for reserved infra.*/platform.*. It is
+// the DISCLOSURE estimate shown before the sponsor confirms — the authoritative
+// charge happens later, through the normal rollup, once the sweep re-points the
+// events.
 //
 // 🔴 dev_served EVENTS ARE EXCLUDED (migration 073). This figure is shown to a
 // sponsor as "what you are about to take on", immediately before they agree to
