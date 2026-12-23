@@ -1365,7 +1365,7 @@ func (s *pgxStore) RawAggregates(ctx context.Context, accountID uuid.UUID, perio
 	if err != nil {
 		return nil, err
 	}
-	_ = stored
+	keepStoredPrices(out, stored)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
