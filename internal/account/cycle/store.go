@@ -117,8 +117,11 @@ type Store interface {
 	//  3. When model != "" it resolves the AUTHORITATIVE per-(metric, model)
 	//     price from metric_model_prices (migration 018), falling back to the
 	//     catalog row when no per-model price exists.
-	//  4. model == "" (and no version snapshot) resolves the (module, metric)
-	//     catalog row directly.
+	//  4. A reserved infra metric with a moduleVersion takes the price stored with
+	//     that version (infra_version_prices, migration 100); a stored NULL means
+	//     the platform default.
+	//  5. Otherwise the (module, metric) catalog row, then for a reserved metric
+	//     the platform default.
 	// priced=false (NULL/absent price) → the metric is metered-but-unpriced and
 	// prices to 0. A per-model row that EXISTS but is RETIRED (active=false)
 	// returns ErrInactiveModelPrice instead of silently falling back to the
@@ -1446,6 +1449,30 @@ func (s *pgxStore) MetricPriceMicros(ctx context.Context, moduleID uuid.UUID, me
 			return 0, false, err
 		}
 		// pgx.ErrNoRows → no per-model price row at all; fall back to the catalog.
+	}
+
+	// INFRA PRICE OF THE VERSION (migration 100): the live catalog row below is
+	// rewritten by every publish, so a version-stamped infra event takes the price
+	// stored with its version instead. It stands exactly where the live row stood,
+	// AFTER the per-model price: a module that absorbs all infra stores 0 for the
+	// infra.ai.* metrics too, and that 0 has never replaced a model's own price.
+	if moduleVersion != "" && isReservedMetric(metric) {
+		stored, err := s.q.LookupInfraVersionPrice(ctx, db.LookupInfraVersionPriceParams{
+			ModuleID:      moduleID.String(),
+			Metric:        metric,
+			ModuleVersion: moduleVersion,
+		})
+		switch {
+		case err == nil && stored.Valid:
+			return stored.Int64, true, nil
+		case err == nil:
+			// The version set no price: the platform default, never the price a
+			// later version may have put in the module's live row.
+			moduleID = usage.PlatformInfraModuleID()
+		case !errors.Is(err, pgx.ErrNoRows):
+			return 0, false, err
+		}
+		// pgx.ErrNoRows → nothing stored for this version; the live row is still its own.
 	}
 
 	price, err := s.q.LookupMetricPrice(ctx, db.LookupMetricPriceParams{
