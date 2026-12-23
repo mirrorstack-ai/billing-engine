@@ -552,8 +552,8 @@ func handler(svc *cycle.Service) func(context.Context, events.CloudWatchEvent) e
 		// (billing_runs status='failed')
 		// and does NOT fail the batch — the next cycle retries it. The handler
 		// returns nil so EventBridge doesn't replay the whole batch, which also
-		// means the Lambda error count stays 0: failed_accounts in the summary
-		// above is the number that says an account was not billed.
+		// means the Lambda error count stays 0. The summary above is what says
+		// an account was not billed: see cycleResult.summary.
 		return nil
 	}
 }
@@ -585,6 +585,14 @@ type cycleResult struct {
 	// however many of its steps failed. Its size is failed_accounts in the run
 	// summary. Written only through failAccount.
 	failedAccounts map[uuid.UUID]struct{}
+	// ListFailed is 1 when a list of accounts could not be read. Nobody on that
+	// list was looked at, so no other number of the run can show it.
+	ListFailed int
+	// SkippedPrepaid / SkippedCeiling count accounts whose usage was kept but not
+	// charged: the account is prepaid or went over its credit limit, or the
+	// amount is above its spend ceiling.
+	SkippedPrepaid int
+	SkippedCeiling int
 
 	// Mid-period per-module overage grace sweep (migration 033, Leg 1).
 	OverageCandidates int // install timers past their grace window this sweep evaluated
@@ -616,15 +624,17 @@ func (r *cycleResult) failAccount(accountID uuid.UUID) {
 }
 
 // summary is the run-summary log line's fields, one list for the Lambda and the
-// local run. failed_accounts is always written, 0 included, so a log metric
-// filter can read it by name and a healthy run differs from a missing one.
+// local run. Every field is always written, 0 included, so a log metric filter
+// can read it by name and a healthy run differs from a missing one. The fields
+// that need a person are failed_accounts, list_failed and set_aside_lines.
 func (r *cycleResult) summary() []any {
 	return []any{
 		"as_of", r.AsOf,
 		"activated", r.Activated, "rolled_up", r.RolledUp, "processed", r.Processed, "charged", r.Charged,
 		"skipped_no_pm", r.SkippedNoPM, "zero_arrears", r.ZeroArrears,
 		"already_run", r.AlreadyRun, "failed_runs", r.FailedRuns, "failed", r.Failed,
-		"failed_accounts", len(r.failedAccounts),
+		"failed_accounts", len(r.failedAccounts), "list_failed", r.ListFailed,
+		"skipped_prepaid", r.SkippedPrepaid, "skipped_ceiling", r.SkippedCeiling,
 		"unactivated_candidates", r.UnactivatedCandidates, "unactivated_rolled_up", r.UnactivatedRolledUp,
 		"unactivated_failed", r.UnactivatedFailed,
 		"unpriced_custom_metrics", r.UnpricedCustomMetrics, "set_aside_lines", r.SetAsideLines,
@@ -663,6 +673,7 @@ func runCycle(ctx context.Context, svc *cycle.Service, at time.Time) cycleResult
 	accounts, err := svc.ActivatedAccounts(ctx)
 	if err != nil {
 		slog.ErrorContext(ctx, "list activated accounts failed", "error", err)
+		res.ListFailed = 1
 		res.Failed++
 		return res
 	}
@@ -783,6 +794,7 @@ func runUnactivatedRollup(ctx context.Context, svc unactivatedRoller, at time.Ti
 	accounts, err := svc.UnactivatedAccountsWithUsage(ctx, start, end)
 	if err != nil {
 		slog.ErrorContext(ctx, "list unactivated accounts with usage failed", "error", err)
+		res.ListFailed = 1
 		res.UnactivatedFailed++
 		res.Failed++
 		return
@@ -908,6 +920,10 @@ func tally(res *cycleResult, accountID uuid.UUID, s *cycle.ChargeSummary) {
 		res.AlreadyRun++
 	case s.Status == cycle.RunStatusSkippedNoPM:
 		res.SkippedNoPM++
+	case s.Status == cycle.RunStatusSkippedPrepaid:
+		res.SkippedPrepaid++
+	case s.Status == cycle.RunStatusSkippedCeiling:
+		res.SkippedCeiling++
 	case s.Status == cycle.RunStatusFailed:
 		res.FailedRuns++
 		res.failAccount(accountID)

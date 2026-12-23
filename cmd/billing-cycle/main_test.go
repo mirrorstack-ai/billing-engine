@@ -15,6 +15,7 @@ import (
 	"github.com/mirrorstack-ai/billing-engine/internal/account/cycle"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/legacyrestamp"
 	"github.com/mirrorstack-ai/billing-engine/internal/billingperiod"
+	billingstripe "github.com/mirrorstack-ai/billing-engine/internal/shared/stripe"
 )
 
 // The per-account anchored window math (AnchoredJustClosed, clamping,
@@ -254,44 +255,100 @@ func TestRunUnactivatedRollup_PerAccountFailureIsCountedNotFatal(t *testing.T) {
 	require.Len(t, fake.calls[good], 1)
 }
 
-// oneFailingAccountStore has two card-bound accounts with nothing to bill. The
-// close of the account named in fail stops at its first step.
-type oneFailingAccountStore struct {
+// runStore is the part of the cycle store one run of these tests reaches. The
+// embedded nil Store makes any other call a panic, never a silent zero.
+type runStore struct {
 	cycle.Store
-	accounts []cycle.AccountAnchor
-	fail     uuid.UUID
+	accounts   []cycle.AccountAnchor
+	failClose  uuid.UUID // this account's close stops at its first step
+	failList   error
+	failCards  error // the list of card-less accounts
+	raws       []cycle.RawAggregate
+	price      int64
+	collection cycle.AccountCollection
+	charged    *int64
 }
 
-func (s oneFailingAccountStore) ActivatedAccounts(context.Context) ([]cycle.AccountAnchor, error) {
-	return s.accounts, nil
+func (s runStore) ActivatedAccounts(context.Context) ([]cycle.AccountAnchor, error) {
+	return s.accounts, s.failList
 }
 
-func (s oneFailingAccountStore) LatestClosedPeriodEnd(context.Context, uuid.UUID) (time.Time, bool, error) {
+func (s runStore) UnactivatedAccountsWithUsage(context.Context, time.Time, time.Time) ([]uuid.UUID, error) {
+	return nil, s.failCards
+}
+
+func (s runStore) LatestClosedPeriodEnd(context.Context, uuid.UUID) (time.Time, bool, error) {
 	return time.Time{}, false, nil
 }
 
-func (s oneFailingAccountStore) OpenPeriodForAccount(_ context.Context, id uuid.UUID, _, _ time.Time) (uuid.UUID, error) {
-	if id == s.fail {
+func (s runStore) OpenPeriodForAccount(_ context.Context, id uuid.UUID, _, _ time.Time) (uuid.UUID, error) {
+	if id == s.failClose {
 		return uuid.Nil, errors.New("boom")
 	}
 	return uuid.New(), nil
 }
 
-func (s oneFailingAccountStore) RawAggregates(context.Context, uuid.UUID, time.Time, time.Time) ([]cycle.RawAggregate, error) {
+func (s runStore) RawAggregates(context.Context, uuid.UUID, time.Time, time.Time) ([]cycle.RawAggregate, error) {
+	return s.raws, nil
+}
+
+func (s runStore) MetricPriceMicros(context.Context, uuid.UUID, string, string, string) (int64, bool, error) {
+	return s.price, true, nil
+}
+
+func (s runStore) UpsertUsageAggregate(_ context.Context, _, _ uuid.UUID, a cycle.MetricAggregate) error {
+	*s.charged += a.ChargedMicros
+	return nil
+}
+
+func (s runStore) PeriodChargedTotal(context.Context, uuid.UUID, time.Time, time.Time) (int64, error) {
+	return *s.charged, nil
+}
+
+func (s runStore) LiveAppsCreatedBefore(context.Context, uuid.UUID, time.Time, int) ([]cycle.AppModuleCount, error) {
 	return nil, nil
 }
 
-func (s oneFailingAccountStore) LiveAppsCreatedBefore(context.Context, uuid.UUID, time.Time, int) ([]cycle.AppModuleCount, error) {
-	return nil, nil
-}
-
-func (s oneFailingAccountStore) CountLiveDomainsActivatedBefore(context.Context, uuid.UUID, time.Time) (int, error) {
+func (s runStore) CountLiveDomainsActivatedBefore(context.Context, uuid.UUID, time.Time) (int, error) {
 	return 0, nil
 }
 
-func (s oneFailingAccountStore) UnactivatedAccountsWithUsage(context.Context, time.Time, time.Time) ([]uuid.UUID, error) {
+func (s runStore) CountOngoingOverModuleTimers(context.Context, uuid.UUID, int, time.Time) (int, error) {
+	return 0, nil
+}
+
+func (s runStore) InsertBillingRun(context.Context, uuid.UUID, time.Time, time.Time) (uuid.UUID, bool, bool, bool, error) {
+	return uuid.New(), true, false, false, nil
+}
+
+func (s runStore) BillingRunFrozenCharge(context.Context, uuid.UUID) (cycle.FrozenBoundaryCharge, bool, error) {
+	return cycle.FrozenBoundaryCharge{}, false, nil
+}
+
+func (s runStore) AccountCollection(context.Context, uuid.UUID) (cycle.AccountCollection, error) {
+	return s.collection, nil
+}
+
+func (s runStore) MemberHighWater(context.Context, uuid.UUID, time.Time, time.Time) ([]cycle.MemberHighWater, error) {
 	return nil, nil
 }
+
+func (s runStore) ApplyDuePlanChanges(context.Context, uuid.UUID, time.Time) (int, error) {
+	return 0, nil
+}
+
+func (s runStore) HasUnpaidInvoice(context.Context, uuid.UUID) (bool, error) { return false, nil }
+
+func (s runStore) TightenAndMarkRun(context.Context, uuid.UUID, cycle.AccountCollection, uuid.UUID, cycle.BillingRunStatus) error {
+	return nil
+}
+
+func (s runStore) MarkBillingRun(context.Context, uuid.UUID, cycle.BillingRunStatus, string, int64) error {
+	return nil
+}
+
+// noStripe panics on any provider call: a run that must not charge cannot reach it.
+type noStripe struct{ billingstripe.Client }
 
 // loggedSummary is the run-summary line as an alarm reads it.
 func loggedSummary(t *testing.T, res *cycleResult) map[string]any {
@@ -306,17 +363,70 @@ func loggedSummary(t *testing.T, res *cycleResult) map[string]any {
 func TestRunCycle_AFailedAccountIsInTheRunSummary(t *testing.T) {
 	good, bad := uuid.New(), uuid.New()
 	at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	store := oneFailingAccountStore{accounts: []cycle.AccountAnchor{
+	store := runStore{accounts: []cycle.AccountAnchor{
 		{ID: bad, ActivatedAt: at.AddDate(0, -3, 0)}, {ID: good, ActivatedAt: at.AddDate(0, -3, 0)},
 	}}
 
 	res := runCycle(context.Background(), cycle.NewService(store, nil), at)
-	require.EqualValues(t, 0, loggedSummary(t, &res)["failed_accounts"], "a healthy run writes 0")
+	fields := loggedSummary(t, &res)
+	for _, name := range []string{"failed_accounts", "list_failed", "set_aside_lines", "skipped_prepaid", "skipped_ceiling"} {
+		require.Contains(t, fields, name, "a healthy run writes every field")
+		require.EqualValues(t, 0, fields[name], name)
+	}
 
-	store.fail = bad
+	store.failClose = bad
 	res = runCycle(context.Background(), cycle.NewService(store, nil), at)
 	require.EqualValues(t, 1, loggedSummary(t, &res)["failed_accounts"])
 	require.Equal(t, 1, res.Failed)
+}
+
+func TestRunCycle_AnUnreadableAccountListIsInTheRunSummary(t *testing.T) {
+	at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	for name, store := range map[string]runStore{
+		"accounts with a card":    {failList: errors.New("boom")},
+		"accounts without a card": {failCards: errors.New("boom")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := runCycle(context.Background(), cycle.NewService(store, nil), at)
+			fields := loggedSummary(t, &res)
+			require.EqualValues(t, 1, fields["list_failed"])
+			require.EqualValues(t, 0, fields["failed_accounts"], "no account is known, so none can be counted")
+		})
+	}
+}
+
+// A wrong line under the line maximum is priced like any other, so it counts
+// towards the credit limit or the spend ceiling. The account is then not
+// charged, and the run summary says so.
+func TestRunCycle_AnAccountHeldByABrokenLineUnderTheMaximumIsCounted(t *testing.T) {
+	at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	line := func(metric, quantity string) cycle.RawAggregate {
+		return cycle.RawAggregate{AppID: uuid.New(), ModuleID: uuid.New(), Metric: metric, Kind: "sum", BillableQuantity: quantity}
+	}
+	for _, tc := range []struct {
+		field, other string
+		collection   cycle.AccountCollection
+	}{
+		{"skipped_prepaid", "skipped_ceiling", cycle.AccountCollection{Mode: cycle.BillingModeArrears, CreditLimitMicros: 25_000_000}},
+		{"skipped_ceiling", "skipped_prepaid", cycle.AccountCollection{
+			Mode: cycle.BillingModeArrears, CreditLimitMicros: 25_000_000, HasSpendCeiling: true, SpendCeilingMicros: 25_000_000}},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			res := runCycle(context.Background(), cycle.NewService(runStore{
+				accounts:   []cycle.AccountAnchor{{ID: uuid.New(), ActivatedAt: at.AddDate(0, -3, 0)}},
+				raws:       []cycle.RawAggregate{line("orders.placed", "400"), line("broken", "10000000000")},
+				price:      50_000,
+				collection: tc.collection,
+				charged:    new(int64),
+			}, noStripe{}), at)
+			fields := loggedSummary(t, &res)
+			require.EqualValues(t, 1, fields[tc.field])
+			require.EqualValues(t, 0, fields[tc.other])
+			require.EqualValues(t, 0, fields["set_aside_lines"], "the line is under the maximum")
+			require.EqualValues(t, 0, fields["failed_accounts"])
+			require.EqualValues(t, 0, fields["charged"])
+		})
+	}
 }
 
 func TestFailAccount_CountsAnAccountOnceHoweverManyStepsFail(t *testing.T) {
