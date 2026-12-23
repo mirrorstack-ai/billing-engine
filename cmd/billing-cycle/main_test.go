@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -250,4 +252,79 @@ func TestRunUnactivatedRollup_PerAccountFailureIsCountedNotFatal(t *testing.T) {
 	require.Equal(t, 1, res.UnactivatedFailed)
 	require.Equal(t, 1, res.UnactivatedRolledUp)
 	require.Len(t, fake.calls[good], 1)
+}
+
+// oneFailingAccountStore has two card-bound accounts with nothing to bill. The
+// close of the account named in fail stops at its first step.
+type oneFailingAccountStore struct {
+	cycle.Store
+	accounts []cycle.AccountAnchor
+	fail     uuid.UUID
+}
+
+func (s oneFailingAccountStore) ActivatedAccounts(context.Context) ([]cycle.AccountAnchor, error) {
+	return s.accounts, nil
+}
+
+func (s oneFailingAccountStore) LatestClosedPeriodEnd(context.Context, uuid.UUID) (time.Time, bool, error) {
+	return time.Time{}, false, nil
+}
+
+func (s oneFailingAccountStore) OpenPeriodForAccount(_ context.Context, id uuid.UUID, _, _ time.Time) (uuid.UUID, error) {
+	if id == s.fail {
+		return uuid.Nil, errors.New("boom")
+	}
+	return uuid.New(), nil
+}
+
+func (s oneFailingAccountStore) RawAggregates(context.Context, uuid.UUID, time.Time, time.Time) ([]cycle.RawAggregate, error) {
+	return nil, nil
+}
+
+func (s oneFailingAccountStore) LiveAppsCreatedBefore(context.Context, uuid.UUID, time.Time, int) ([]cycle.AppModuleCount, error) {
+	return nil, nil
+}
+
+func (s oneFailingAccountStore) CountLiveDomainsActivatedBefore(context.Context, uuid.UUID, time.Time) (int, error) {
+	return 0, nil
+}
+
+func (s oneFailingAccountStore) UnactivatedAccountsWithUsage(context.Context, time.Time, time.Time) ([]uuid.UUID, error) {
+	return nil, nil
+}
+
+// loggedSummary is the run-summary line as an alarm reads it.
+func loggedSummary(t *testing.T, res *cycleResult) map[string]any {
+	t.Helper()
+	var line bytes.Buffer
+	slog.New(slog.NewJSONHandler(&line, nil)).Info("run complete", res.summary()...)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(line.Bytes(), &fields))
+	return fields
+}
+
+func TestRunCycle_AFailedAccountIsInTheRunSummary(t *testing.T) {
+	good, bad := uuid.New(), uuid.New()
+	at := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	store := oneFailingAccountStore{accounts: []cycle.AccountAnchor{
+		{ID: bad, ActivatedAt: at.AddDate(0, -3, 0)}, {ID: good, ActivatedAt: at.AddDate(0, -3, 0)},
+	}}
+
+	res := runCycle(context.Background(), cycle.NewService(store, nil), at)
+	require.EqualValues(t, 0, loggedSummary(t, &res)["failed_accounts"], "a healthy run writes 0")
+
+	store.fail = bad
+	res = runCycle(context.Background(), cycle.NewService(store, nil), at)
+	require.EqualValues(t, 1, loggedSummary(t, &res)["failed_accounts"])
+	require.Equal(t, 1, res.Failed)
+}
+
+func TestFailAccount_CountsAnAccountOnceHoweverManyStepsFail(t *testing.T) {
+	var res cycleResult
+	a, b := uuid.New(), uuid.New()
+	res.failAccount(a)
+	res.failAccount(a)
+	res.failAccount(b)
+	require.EqualValues(t, 2, loggedSummary(t, &res)["failed_accounts"])
+	require.Equal(t, 3, res.Failed)
 }

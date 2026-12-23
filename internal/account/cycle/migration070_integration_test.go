@@ -110,7 +110,7 @@ func TestMigration070_UnknownTaskGPUModelCannotBillThroughHistoricalOrCatalogFal
 	_, err = cycle.NewService(cycle.NewStore(pool), nil).RollupPeriod(
 		ctx, acct, mustTime(t, pStart), mustTime(t, pEnd))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "active exact price")
+	require.Contains(t, err.Error(), "positive exact price")
 }
 
 func TestMigration070_RemovingG5GPriceMakesBillingFailClosed(t *testing.T) {
@@ -131,7 +131,7 @@ func TestMigration070_RemovingG5GPriceMakesBillingFailClosed(t *testing.T) {
 	_, err = cycle.NewService(cycle.NewStore(pool), nil).RollupPeriod(
 		ctx, acct, mustTime(t, pStart), mustTime(t, pEnd))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "active exact price")
+	require.Contains(t, err.Error(), "positive exact price")
 }
 
 func TestMigration070_ZeroG5GPriceMakesBillingFailClosed(t *testing.T) {
@@ -152,7 +152,7 @@ func TestMigration070_ZeroG5GPriceMakesBillingFailClosed(t *testing.T) {
 	_, err = cycle.NewService(cycle.NewStore(pool), nil).RollupPeriod(
 		ctx, acct, mustTime(t, pStart), mustTime(t, pEnd))
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "positive active exact price")
+	require.Contains(t, err.Error(), "positive exact price")
 }
 
 func TestMigration070_ModelPriceSchemaRejectsNegativePrice(t *testing.T) {

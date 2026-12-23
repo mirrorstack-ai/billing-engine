@@ -119,9 +119,8 @@ type LookupModelPriceRow struct {
 // LookupMetricPrice catalog row, the legitimate unpriced-model path) from "a row
 // exists but was RETIRED to active = false". The latter must NOT silently fall
 // back to the catalog's conservative (Haiku-floor) fallback price — that would
-// under-bill a deliberately-retired model at a cheaper rate, defeating the loud
-// revenue-leak guard the rollup enforces for missing infra prices. The Go caller
-// fails the cycle loud on an inactive AI price instead.
+// under-bill a deliberately-retired model at a cheaper rate. The Go caller bills
+// a retired row at this row's own unit_price_micros, the last price it had.
 func (q *Queries) LookupModelPrice(ctx context.Context, arg LookupModelPriceParams) (LookupModelPriceRow, error) {
 	row := q.db.QueryRow(ctx, lookupModelPrice, arg.Metric, arg.Model)
 	var i LookupModelPriceRow
@@ -884,7 +883,7 @@ INSERT INTO ms_billing.usage_aggregates (
     aggregation_key, dev_served,
     billable_quantity, unit_price_micros,
     customer_markup_num, customer_markup_den,
-    raw_cost_micros, charged_micros, active_seconds, period_days, rolled_up_at
+    raw_cost_micros, charged_micros, active_seconds, period_days, set_aside, rolled_up_at
 ) VALUES (
     $1::uuid, $2::uuid, $3::uuid, $4::uuid,
     $5::text, $6::text, $7::text,
@@ -893,7 +892,8 @@ INSERT INTO ms_billing.usage_aggregates (
     $11::numeric, $12::bigint,
     $13::integer, $14::integer,
     $15::bigint, $16::bigint,
-    $17::numeric, $18::numeric, now()
+    $17::numeric, $18::numeric,
+    $19::boolean, now()
 )
 ON CONFLICT (
     period_id, app_id, module_id, metric, model, module_version,
@@ -909,6 +909,7 @@ DO UPDATE SET
     charged_micros      = EXCLUDED.charged_micros,
     active_seconds      = EXCLUDED.active_seconds,
     period_days         = EXCLUDED.period_days,
+    set_aside           = EXCLUDED.set_aside,
     rolled_up_at        = EXCLUDED.rolled_up_at
 `
 
@@ -931,6 +932,7 @@ type UpsertUsageAggregateParams struct {
 	ChargedMicros     int64               `json:"charged_micros"`
 	ActiveSeconds     pgtype.Numeric      `json:"active_seconds"`
 	PeriodDays        pgtype.Numeric      `json:"period_days"`
+	SetAside          bool                `json:"set_aside"`
 }
 
 // UpsertUsageAggregate writes the snapshotted billable record idempotently:
@@ -976,6 +978,7 @@ func (q *Queries) UpsertUsageAggregate(ctx context.Context, arg UpsertUsageAggre
 		arg.ChargedMicros,
 		arg.ActiveSeconds,
 		arg.PeriodDays,
+		arg.SetAside,
 	)
 	return err
 }

@@ -20,19 +20,10 @@ import (
 	"github.com/mirrorstack-ai/billing-engine/internal/meteringlock"
 )
 
-// ErrInactiveModelPrice is returned by MetricPriceMicros when a usage row's
-// (metric, model) has a per-model price ROW that has been retired (active =
-// false). It is deliberately NOT pgx.ErrNoRows: a missing row legitimately falls
-// back to the catalog price, but a retired model price must fail the cycle loud
-// rather than silently bill at the cheaper catalog (Haiku-floor) fallback — that
-// would under-bill a deliberately-retired model and defeat the rollup's loud
-// revenue-leak guard. The Service maps this to a loud Internal error.
 var (
-	ErrInactiveModelPrice = errors.New("per-model price is retired (active=false)")
-
-	// ErrTaskGPUModelPrice means task GPU usage cannot resolve a positive active
-	// exact price. It never falls back to another pricing source.
-	ErrTaskGPUModelPrice = errors.New("task GPU model is not admitted or has no positive active exact price")
+	// ErrTaskGPUModelPrice means task GPU usage cannot resolve a positive exact
+	// price. It never falls back to another pricing source.
+	ErrTaskGPUModelPrice = errors.New("task GPU model is not admitted or has no positive exact price")
 
 	// ErrCreditRailRequired means a fresh Stripe claim lost the account-lock
 	// race to a standard→credits transition. No Stripe marker or network call
@@ -106,8 +97,8 @@ type Store interface {
 	// MetricPriceMicros returns the per-unit customer price snapshotted onto the
 	// aggregate. Resolution order (usage-time-pricing Phase 1, migration 044):
 	//  1. TASK-GPU FIRST: infra.task.gpu.hours requires an admitted model and
-	//     an active exact metric_model_prices row. It never uses a version,
-	//     per-module, or catalog fallback.
+	//     an exact metric_model_prices row with a positive price. It never uses
+	//     a version, per-module, or catalog fallback.
 	//  2. VERSION-FIRST: when moduleVersion != "", try the IMMUTABLE
 	//     per-(module, metric, module_version) snapshot (metric_version_prices).
 	//     A hit wins outright — this is what stops a later version's re-price
@@ -121,9 +112,8 @@ type Store interface {
 	//     catalog row directly.
 	// priced=false (NULL/absent price) → the metric is metered-but-unpriced and
 	// prices to 0. A per-model row that EXISTS but is RETIRED (active=false)
-	// returns ErrInactiveModelPrice instead of silently falling back to the
-	// cheaper catalog floor — the Service fails the cycle loud rather than
-	// under-bill a deliberately-retired model.
+	// prices at its own unit price — the last one it had — never at the cheaper
+	// catalog floor.
 	MetricPriceMicros(ctx context.Context, moduleID uuid.UUID, metric, model, moduleVersion string) (micros int64, priced bool, err error)
 
 	// UpsertUsageAggregate writes one snapshotted billable record idempotently
@@ -1391,10 +1381,10 @@ func (s *pgxStore) MetricPriceMicros(ctx context.Context, moduleID uuid.UUID, me
 		if err != nil {
 			return 0, false, err
 		}
-		if !row.Active || row.UnitPriceMicros <= 0 {
+		if row.UnitPriceMicros <= 0 {
 			return 0, false, fmt.Errorf("%w: metric=%s model=%s active=%t price=%d", ErrTaskGPUModelPrice, metric, model, row.Active, row.UnitPriceMicros)
 		}
-		return row.UnitPriceMicros, true, nil
+		return row.UnitPriceMicros, true, nil // a retired row still carries its last price
 	}
 
 	// VERSION-FIRST (usage-time-pricing Phase 1, migration 044): an event
@@ -1428,18 +1418,16 @@ func (s *pgxStore) MetricPriceMicros(ctx context.Context, moduleID uuid.UUID, me
 	// catalog row below (the sentinel metric_definitions fallback), so a model
 	// with no per-model price still bills at the metric's fallback rate rather
 	// than zero-charging. A row that EXISTS but is RETIRED (active = false) is a
-	// different case: it must NOT silently fall back to the cheaper catalog floor
-	// (that would under-bill a deliberately-retired model), so it returns
-	// ErrInactiveModelPrice and the Service fails the cycle loud.
+	// different case: the usage happened while the model was offered, so it bills
+	// at the row's own unit price, the last one it had — never at the cheaper
+	// catalog floor, and never by failing the account's whole cycle. The live
+	// budget reads price a retired row the same way (AppPeriodAISpendMicros).
 	if model != "" {
 		row, err := s.q.LookupModelPrice(ctx, db.LookupModelPriceParams{
 			Metric: metric,
 			Model:  model,
 		})
 		if err == nil {
-			if !row.Active {
-				return 0, false, fmt.Errorf("%w: metric=%s model=%s", ErrInactiveModelPrice, metric, model)
-			}
 			return row.UnitPriceMicros, true, nil // NOT NULL column → a row means priced
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -1532,6 +1520,7 @@ func (s *pgxStore) UpsertUsageAggregate(ctx context.Context, periodID, accountID
 		ChargedMicros:     agg.ChargedMicros,
 		ActiveSeconds:     activeSeconds,
 		PeriodDays:        periodDays,
+		SetAside:          agg.SetAside,
 	})
 }
 

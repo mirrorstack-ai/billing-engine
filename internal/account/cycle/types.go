@@ -116,6 +116,10 @@ type MetricAggregate struct {
 	MarkupDen       int
 	RawCostMicros   int64
 	ChargedMicros   int64
+	// SetAside marks a line whose amount could not be billed (migration 099):
+	// RawCostMicros and ChargedMicros are 0, BillableQuantity and
+	// UnitPriceMicros stay as measured. See RollupSummary.SetAsideLines.
+	SetAside bool
 
 	// ActiveSeconds / PeriodDays (migration 044) are the window-proration
 	// reproducibility snapshot for a LEVEL metric (peak, time_weighted): the
@@ -162,6 +166,10 @@ type RollupSummary struct {
 	// priced=true and is NOT listed here. A reserved metric never appears: an
 	// unpriced reserved metric fails the rollup instead.
 	UnpricedCustomMetrics []UnpricedMetric
+	// SetAsideLines counts the lines this rollup stored at 0 with the set_aside
+	// mark because their amount is outside [0, maxLineMicros]. Each one is also
+	// logged where it was set aside; every other line is billed as usual.
+	SetAsideLines int
 }
 
 // UnpricedMetric names one custom metric a rollup priced at 0 for want of any
