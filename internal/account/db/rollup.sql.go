@@ -830,6 +830,54 @@ func (q *Queries) RollupTimeWeightedKind(ctx context.Context, arg RollupTimeWeig
 	return items, nil
 }
 
+const storedLinePrices = `-- name: StoredLinePrices :many
+SELECT app_id, module_id, metric, model, module_version, kind, dev_served, unit_price_micros
+FROM ms_billing.usage_aggregates ua
+WHERE period_id = $1::uuid
+`
+
+type StoredLinePricesRow struct {
+	AppID           string              `json:"app_id"`
+	ModuleID        string              `json:"module_id"`
+	Metric          string              `json:"metric"`
+	Model           string              `json:"model"`
+	ModuleVersion   string              `json:"module_version"`
+	Kind            MsBillingMetricKind `json:"kind"`
+	DevServed       bool                `json:"dev_served"`
+	UnitPriceMicros int64               `json:"unit_price_micros"`
+}
+
+// StoredLinePrices returns the unit price each stored line of one period has
+// (billing-engine#219), read once by a re-run of a closed month.
+func (q *Queries) StoredLinePrices(ctx context.Context, periodID string) ([]StoredLinePricesRow, error) {
+	rows, err := q.db.Query(ctx, storedLinePrices, periodID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StoredLinePricesRow{}
+	for rows.Next() {
+		var i StoredLinePricesRow
+		if err := rows.Scan(
+			&i.AppID,
+			&i.ModuleID,
+			&i.Metric,
+			&i.Model,
+			&i.ModuleVersion,
+			&i.Kind,
+			&i.DevServed,
+			&i.UnitPriceMicros,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertDeveloperSettlement = `-- name: UpsertDeveloperSettlement :exec
 INSERT INTO ms_billing.developer_settlements (
     period_id, account_id, module_id, developer_id,

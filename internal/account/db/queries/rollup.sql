@@ -554,3 +554,10 @@ DO UPDATE SET
     margin_share_class    = EXCLUDED.margin_share_class,
     platform_take_micros  = EXCLUDED.platform_take_micros,
     developer_owed_micros = EXCLUDED.developer_owed_micros;
+
+-- StoredLinePrices returns the unit price each stored line of one period has
+-- (billing-engine#219), read once by a re-run of a closed month.
+-- name: StoredLinePrices :many
+SELECT app_id, module_id, metric, model, module_version, kind, dev_served, unit_price_micros
+FROM ms_billing.usage_aggregates ua
+WHERE period_id = @period_id::uuid;

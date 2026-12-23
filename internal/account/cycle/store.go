@@ -126,6 +126,10 @@ type Store interface {
 	// under-bill a deliberately-retired model.
 	MetricPriceMicros(ctx context.Context, moduleID uuid.UUID, metric, model, moduleVersion string) (micros int64, priced bool, err error)
 
+	// StoredLinePrices returns the unit prices of the lines already stored for
+	// one period, except the set-aside ones.
+	StoredLinePrices(ctx context.Context, periodID uuid.UUID) (map[LineKey]int64, error)
+
 	// UpsertUsageAggregate writes one snapshotted billable record idempotently
 	// on (period_id, app_id, module_id, metric, model, module_version,
 	// aggregation_key, dev_served). A re-run upserts the identical row.
