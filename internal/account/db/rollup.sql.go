@@ -911,6 +911,18 @@ DO UPDATE SET
     period_days         = EXCLUDED.period_days,
     set_aside           = EXCLUDED.set_aside,
     rolled_up_at        = EXCLUDED.rolled_up_at
+WHERE NOT (
+    usage_aggregates.set_aside
+    AND EXISTS (
+        SELECT 1
+        FROM ms_billing.billing_periods bp
+        JOIN ms_billing.billing_runs r
+          ON r.account_id = bp.account_id
+         AND r.period_start = bp.period_start AND r.period_end = bp.period_end
+        WHERE bp.id = usage_aggregates.period_id
+          AND (r.status IN ('invoiced', 'proposed') OR r.proposal_attempted_at IS NOT NULL)
+    )
+)
 `
 
 type UpsertUsageAggregateParams struct {
@@ -958,6 +970,12 @@ type UpsertUsageAggregateParams struct {
 // to notice. charged_micros IS still computed and stored for a dev_served row:
 // that is the figure the console shows a developer, and it is excluded from
 // money by the readers, never by writing a zero here.
+//
+// A set_aside row (migration 099) is left untouched once its period's bill is
+// final: the run is invoiced, or its amount was handed to the intent proposer
+// and can no longer change (migration 083). A later correction of the event
+// cannot reach that bill, so pricing the row again would only make it look
+// billed. Until then a re-run prices it like any other row and clears the mark.
 func (q *Queries) UpsertUsageAggregate(ctx context.Context, arg UpsertUsageAggregateParams) error {
 	_, err := q.db.Exec(ctx, upsertUsageAggregate,
 		arg.PeriodID,

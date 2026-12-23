@@ -15,8 +15,8 @@ import (
 )
 
 // Migration 099 (usage_aggregates.set_aside) against a real Postgres: the mark
-// is stored, the money reader sums only what is billed, a re-run after the bad
-// event is corrected clears the mark, and a retired model bills at its own price.
+// is stored, the money reader sums only what is billed, a correction made before
+// the bill is final is billed, and a retired model bills at its own price.
 func TestMigration099_ABadLineIsMarkedAndTheRestIsBilled(t *testing.T) {
 	pool := testutil.NewTestDB(t)
 	ctx := context.Background()
@@ -72,4 +72,53 @@ func TestMigration099_ABadLineIsMarkedAndTheRestIsBilled(t *testing.T) {
 	setAside, charged = marked()
 	require.False(t, setAside)
 	require.EqualValues(t, 3_000, charged)
+}
+
+// Once the period's bill is final a correction cannot reach it, so the line
+// keeps its mark and its 0 instead of looking billed.
+func TestMigration099_ACorrectionAfterTheBillKeepsTheMark(t *testing.T) {
+	pool := testutil.NewTestDB(t)
+	ctx := context.Background()
+	store := cycle.NewStore(pool)
+	svc := cycle.NewService(store, nil)
+	start, end := mustTime(t, pStart), mustTime(t, pEnd)
+	app, mod := uuid.New(), uuid.New()
+	seedMetricDef(t, pool, mod, "broken", usage.KindSum, 1_000)
+
+	for _, tc := range []struct {
+		status cycle.BillingRunStatus
+		kept   bool
+	}{
+		{cycle.RunStatusInvoiced, true},
+		{cycle.RunStatusProposed, true},
+		{cycle.RunStatusSkippedPrepaid, false},
+		{cycle.RunStatusFailed, false},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			acct := seedAccount(t, pool)
+			seedEvent(t, pool, acct, app, mod, "broken", usage.KindSum, 1e300, "2026-06-02T00:00:00Z")
+			_, err := svc.RollupPeriod(ctx, acct, start, end)
+			require.NoError(t, err)
+			runID, _, _, _, err := store.InsertBillingRun(ctx, acct, start, end)
+			require.NoError(t, err)
+			require.NoError(t, store.MarkBillingRun(ctx, runID, tc.status, "", 0))
+
+			_, err = pool.Exec(ctx, `UPDATE ms_billing.usage_events SET value = 3 WHERE account_id = $1`, acct.String())
+			require.NoError(t, err)
+			_, err = svc.RollupPeriod(ctx, acct, start, end)
+			require.NoError(t, err)
+
+			var setAside bool
+			var charged int64
+			require.NoError(t, pool.QueryRow(ctx,
+				`SELECT set_aside, charged_micros FROM ms_billing.usage_aggregates WHERE account_id = $1`,
+				acct.String()).Scan(&setAside, &charged))
+			require.Equal(t, tc.kept, setAside)
+			if tc.kept {
+				require.Zero(t, charged)
+			} else {
+				require.EqualValues(t, 3_000, charged)
+			}
+		})
+	}
 }
