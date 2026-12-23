@@ -190,6 +190,51 @@ WHERE t.module_id = @module_id::uuid
         AND sentinel.metric = t.metric
   );
 
+-- ModuleVersionsWithInfraPrices lists the versions of a module whose infra usage
+-- may still be priced: any version with usage, with an own-meter price (044) or
+-- with stored infra prices (100). SyncInfraPriceOverrides stores the live prices
+-- for them before it changes those prices.
+-- name: ModuleVersionsWithInfraPrices :many
+SELECT module_version::text AS module_version
+FROM ms_billing.usage_events
+WHERE module_id = @module_id::uuid AND module_version <> ''
+UNION
+SELECT module_version FROM ms_billing.metric_version_prices
+WHERE module_id = @module_id::uuid AND module_version <> ''
+UNION
+SELECT module_version FROM ms_billing.infra_version_prices
+WHERE module_id = @module_id::uuid;
+
+-- StoreInfraVersionPrices stores the module's LIVE infra prices for the given
+-- versions, one row per platform metric; NULL where the module has no price of
+-- its own (migration 100). DO NOTHING: a price a version already has never moves.
+-- name: StoreInfraVersionPrices :exec
+INSERT INTO ms_billing.infra_version_prices (
+    module_id, module_version, metric, unit_price_micros
+)
+SELECT @module_id::uuid, version.name, sentinel.metric, own.unit_price_micros
+FROM unnest(@module_versions::text[]) AS version(name)
+CROSS JOIN ms_billing.metric_definitions sentinel
+LEFT JOIN ms_billing.metric_definitions own
+    ON own.module_id = @module_id::uuid AND own.metric = sentinel.metric
+WHERE sentinel.module_id = '00000000-0000-0000-0000-000000000000'
+ON CONFLICT (module_id, module_version, metric) DO NOTHING;
+
+-- DeleteUnusedInfraVersionPrices clears the stored prices of a version nobody has
+-- used, so a version recorded again before its release takes the new declaration.
+-- After the first use this deletes nothing.
+-- name: DeleteUnusedInfraVersionPrices :exec
+DELETE FROM ms_billing.infra_version_prices p
+WHERE p.module_id = @module_id::uuid
+  AND p.module_version = @module_version::text
+  AND NOT EXISTS (
+      SELECT 1
+      FROM ms_billing.usage_events e
+      WHERE e.module_id = @module_id::uuid
+        AND e.module_version = @module_version::text
+        AND e.module_version <> ''
+  );
+
 -- LookupMetricDefinition returns the authoritative kind + per-unit customer
 -- price for a (module, metric). The ingest path uses it to REJECT an
 -- undeclared metric (no row → INVALID_INPUT) and to snapshot `kind` onto

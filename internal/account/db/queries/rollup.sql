@@ -411,6 +411,14 @@ SELECT unit_price_micros
 FROM ms_billing.metric_version_prices
 WHERE module_id = $1 AND metric = $2 AND module_version = $3;
 
+-- LookupInfraVersionPrice returns the infra price stored with a module version
+-- (migration 100). A NULL price = the version set none, so the platform default
+-- applies; no row = nothing stored for this version, so the live row applies.
+-- name: LookupInfraVersionPrice :one
+SELECT unit_price_micros
+FROM ms_billing.infra_version_prices
+WHERE module_id = $1 AND metric = $2 AND module_version = $3;
+
 -- LookupModelPrice returns the RAW provider COGS for a (metric, model) pair from
 -- the per-model side-table (migration 018) — the AUTHORITATIVE price when a
 -- usage_event carries a model. unit_price_micros is NOT NULL here (a row exists

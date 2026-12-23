@@ -76,7 +76,12 @@ type Store interface {
 	// A metric with no sentinel row (seed drift the service can't catch — it
 	// validates against the in-Go registry, not the DB) affects 0 rows and is
 	// surfaced as an error rather than a silent no-op.
-	SyncInfraPriceOverrides(ctx context.Context, moduleID uuid.UUID, absorbAll bool, overrides []InfraPriceOverride) error
+	//
+	// The live rows it rewrites are ONE price per module, so it also keeps the
+	// price per version (migration 100): first the prices about to change are
+	// stored for every version that still relies on them, then the new ones are
+	// stored for moduleVersion. moduleVersion "" stores none for the new state.
+	SyncInfraPriceOverrides(ctx context.Context, moduleID uuid.UUID, moduleVersion string, absorbAll bool, overrides []InfraPriceOverride) error
 
 	// InsertUsageEvent writes one raw metered fact, idempotent on
 	// event_id. recorded=false means ON CONFLICT(event_id) DO NOTHING
@@ -910,7 +915,7 @@ func (s *pgxStore) UpsertMetricVersionPrices(ctx context.Context, prices []Metri
 // 🔴 NO EARLY RETURN ON AN EMPTY SET. The predecessor's `if len(overrides) == 0
 // { return nil }` is precisely what made an override unwithdrawable: the one call
 // that means "I declare nothing any more" was the one call that did nothing.
-func (s *pgxStore) SyncInfraPriceOverrides(ctx context.Context, moduleID uuid.UUID, absorbAll bool, overrides []InfraPriceOverride) error {
+func (s *pgxStore) SyncInfraPriceOverrides(ctx context.Context, moduleID uuid.UUID, moduleVersion string, absorbAll bool, overrides []InfraPriceOverride) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -920,6 +925,19 @@ func (s *pgxStore) SyncInfraPriceOverrides(ctx context.Context, moduleID uuid.UU
 	defer tx.Rollback(ctx)
 
 	qtx := s.q.WithTx(tx)
+
+	// 0. Before any live price changes, store it for the versions priced by it:
+	//    versions recorded before migration 100, and platform metrics added since
+	//    a version was recorded. Prices already stored stay as they are.
+	known, err := qtx.ModuleVersionsWithInfraPrices(ctx, moduleID.String())
+	if err != nil {
+		return err
+	}
+	if err := qtx.StoreInfraVersionPrices(ctx, db.StoreInfraVersionPricesParams{
+		ModuleID: moduleID.String(), ModuleVersions: known,
+	}); err != nil {
+		return err
+	}
 
 	// 1. ms.AbsorbInfra(): price 0 for every active sentinel metric. Read from
 	//    the catalog, so a metric seeded after this module published is absorbed
@@ -964,6 +982,22 @@ func (s *pgxStore) SyncInfraPriceOverrides(ctx context.Context, moduleID uuid.UU
 	}
 	if err != nil {
 		return err
+	}
+
+	// 4. Store the resulting prices with the version being recorded. A version may
+	//    be recorded again until it is released, so what an unused one had stored
+	//    is replaced; from its first usage event on, both calls change nothing.
+	if moduleVersion != "" {
+		if err := qtx.DeleteUnusedInfraVersionPrices(ctx, db.DeleteUnusedInfraVersionPricesParams{
+			ModuleID: moduleID.String(), ModuleVersion: moduleVersion,
+		}); err != nil {
+			return err
+		}
+		if err := qtx.StoreInfraVersionPrices(ctx, db.StoreInfraVersionPricesParams{
+			ModuleID: moduleID.String(), ModuleVersions: []string{moduleVersion},
+		}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

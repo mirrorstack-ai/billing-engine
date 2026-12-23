@@ -780,6 +780,15 @@ type MsBillingEvidenceRecord struct {
 	RecordedAt      time.Time   `json:"recorded_at"`
 }
 
+// Migration 100: the raw infra price each module version was recorded with. NULL price = platform default. Fixed from the first use of the version.
+type MsBillingInfraVersionPrice struct {
+	ModuleID        string      `json:"module_id"`
+	ModuleVersion   string      `json:"module_version"`
+	Metric          string      `json:"metric"`
+	UnitPriceMicros pgtype.Int8 `json:"unit_price_micros"`
+	CreatedAt       time.Time   `json:"created_at"`
+}
+
 type MsBillingIntentGroup struct {
 	IntentDigest string    `json:"intent_digest"`
 	GroupID      string    `json:"group_id"`

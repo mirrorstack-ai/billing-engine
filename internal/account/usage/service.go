@@ -798,6 +798,12 @@ func (s *Service) SetMetricVersionPrices(ctx context.Context, req SetMetricVersi
 	return &SetMetricVersionPricesResponse{Synced: len(req.Prices)}, nil
 }
 
+// devModuleVersion is the label api-platform sends for a module under a dev
+// tunnel (devMetricVersion in its internal/applications/service/metric_sync.go).
+// That manifest is edited in place under one label, so it is not a version whose
+// prices can be stored.
+const devModuleVersion = "vdev"
+
 // SetInfraPriceOverrides writes a module's per-metric price OVERRIDES for the
 // reserved platform-infra metrics it re-priced via ms.Meter("infra.X",
 // ms.Price(n)) (decision 19 §4.3). It is the INVERSE of SetMetricDefinitions
@@ -829,6 +835,9 @@ func (s *Service) SetMetricVersionPrices(ctx context.Context, req SetMetricVersi
 // last ms.Price it declared. The predecessor upserted and returned early on an
 // empty list, which made an override write-once: the price outlived the
 // declaration and the app owner kept paying it.
+//
+// The prices are also stored with req.ModuleVersion (migration 100), and usage of
+// that version is priced from there: a later publish changes only later versions.
 //
 // Platform CONTROL-PLANE call (internal secret, not the meter secret),
 // all-or-nothing (one transaction in the store), idempotent per
@@ -870,7 +879,11 @@ func (s *Service) SetInfraPriceOverrides(ctx context.Context, req SetInfraPriceO
 		}
 		overrides = append(overrides, o)
 	}
-	if err := s.store.SyncInfraPriceOverrides(ctx, req.ModuleID, req.AbsorbAll, overrides); err != nil {
+	version := req.ModuleVersion
+	if version == devModuleVersion {
+		version = ""
+	}
+	if err := s.store.SyncInfraPriceOverrides(ctx, req.ModuleID, version, req.AbsorbAll, overrides); err != nil {
 		return nil, billing.Internal("sync infra price overrides failed", err)
 	}
 	return &SetInfraPriceOverridesResponse{Synced: len(overrides), AbsorbAll: req.AbsorbAll}, nil

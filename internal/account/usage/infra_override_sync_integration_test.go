@@ -59,7 +59,7 @@ func TestSyncInfraPriceOverrides_AbsorbAllExpandsFromTheSeededCatalog(t *testing
 	store := overrideStore(t, pool)
 	mod := uuid.New()
 
-	require.NoError(t, store.SyncInfraPriceOverrides(context.Background(), mod, true, nil))
+	require.NoError(t, store.SyncInfraPriceOverrides(context.Background(), mod, "", true, nil))
 
 	// The expansion is the SEEDED sentinel catalog — the caller named nothing.
 	var active int
@@ -90,7 +90,7 @@ func TestSyncInfraPriceOverrides_ExplicitOverrideBeatsAbsorbAll(t *testing.T) {
 	store := overrideStore(t, pool)
 	mod := uuid.New()
 
-	require.NoError(t, store.SyncInfraPriceOverrides(context.Background(), mod, true,
+	require.NoError(t, store.SyncInfraPriceOverrides(context.Background(), mod, "", true,
 		[]usage.InfraPriceOverride{{Metric: "infra.egress.api.bytes", UnitPriceMicros: 120_000}}))
 
 	egress, ok := moduleOverride(t, pool, mod, "infra.egress.api.bytes")
@@ -108,13 +108,13 @@ func TestSyncInfraPriceOverrides_EmptyPayloadWithdrawsEverything(t *testing.T) {
 	ctx := context.Background()
 	mod := uuid.New()
 
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, false,
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, "", false,
 		[]usage.InfraPriceOverride{{Metric: "infra.compute.walltime.ms", UnitPriceMicros: 5}}))
 	require.Equal(t, 1, countModuleReserved(t, pool, mod))
 
 	// The author deletes the declaration and republishes. An empty keep-array
 	// must delete — see the file header on = ANY('{}') vs = ANY(NULL).
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, false, nil))
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, "", false, nil))
 	require.Equal(t, 0, countModuleReserved(t, pool, mod),
 		"the withdrawn override is gone; the line reverts to the platform default")
 }
@@ -130,12 +130,12 @@ func TestSyncInfraPriceOverrides_WithdrawalIsScopedToTheModuleAndTheReservedName
 		ModuleID: mine, Metric: "video.publish", Kind: usage.KindCount, Unit: "video",
 		UnitPriceMicros: 30_000, Priced: true, Active: true,
 	}}))
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, other, false,
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, other, "", false,
 		[]usage.InfraPriceOverride{{Metric: "infra.compute.walltime.ms", UnitPriceMicros: 7}}))
 
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mine, false,
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mine, "", false,
 		[]usage.InfraPriceOverride{{Metric: "infra.compute.walltime.ms", UnitPriceMicros: 5}}))
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mine, false, nil))
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mine, "", false, nil))
 
 	// My custom metric survives — it belongs to SetMetricDefinitions, not here.
 	var customPrice int64
@@ -163,7 +163,7 @@ func TestSyncInfraPriceOverrides_AbsorbAllSweepsARetiredMetric(t *testing.T) {
 	ctx := context.Background()
 	mod := uuid.New()
 
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, true, nil))
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, "", true, nil))
 	_, ok := moduleOverride(t, pool, mod, "infra.cron.count")
 	require.True(t, ok, "precondition: absorbed")
 
@@ -173,7 +173,7 @@ func TestSyncInfraPriceOverrides_AbsorbAllSweepsARetiredMetric(t *testing.T) {
 		 WHERE module_id = '00000000-0000-0000-0000-000000000000' AND metric = 'infra.cron.count'`)
 	require.NoError(t, err)
 
-	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, true, nil))
+	require.NoError(t, store.SyncInfraPriceOverrides(ctx, mod, "", true, nil))
 	_, still := moduleOverride(t, pool, mod, "infra.cron.count")
 	require.False(t, still, "a retired metric is neither re-absorbed nor left behind")
 }

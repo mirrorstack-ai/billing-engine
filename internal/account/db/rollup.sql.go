@@ -35,6 +35,28 @@ func (q *Queries) CloseBillingPeriodForRollup(ctx context.Context, arg CloseBill
 	return err
 }
 
+const lookupInfraVersionPrice = `-- name: LookupInfraVersionPrice :one
+SELECT unit_price_micros
+FROM ms_billing.infra_version_prices
+WHERE module_id = $1 AND metric = $2 AND module_version = $3
+`
+
+type LookupInfraVersionPriceParams struct {
+	ModuleID      string `json:"module_id"`
+	Metric        string `json:"metric"`
+	ModuleVersion string `json:"module_version"`
+}
+
+// LookupInfraVersionPrice returns the infra price stored with a module version
+// (migration 100). A NULL price = the version set none, so the platform default
+// applies; no row = nothing stored for this version, so the live row applies.
+func (q *Queries) LookupInfraVersionPrice(ctx context.Context, arg LookupInfraVersionPriceParams) (pgtype.Int8, error) {
+	row := q.db.QueryRow(ctx, lookupInfraVersionPrice, arg.ModuleID, arg.Metric, arg.ModuleVersion)
+	var unit_price_micros pgtype.Int8
+	err := row.Scan(&unit_price_micros)
+	return unit_price_micros, err
+}
+
 const lookupMetricPrice = `-- name: LookupMetricPrice :one
 SELECT unit_price_micros
 FROM ms_billing.metric_definitions

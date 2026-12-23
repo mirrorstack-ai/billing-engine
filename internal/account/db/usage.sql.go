@@ -1234,6 +1234,32 @@ func (q *Queries) DeleteInfraPriceOverridesNotInOrActive(ctx context.Context, ar
 	return result.RowsAffected(), nil
 }
 
+const deleteUnusedInfraVersionPrices = `-- name: DeleteUnusedInfraVersionPrices :exec
+DELETE FROM ms_billing.infra_version_prices p
+WHERE p.module_id = $1::uuid
+  AND p.module_version = $2::text
+  AND NOT EXISTS (
+      SELECT 1
+      FROM ms_billing.usage_events e
+      WHERE e.module_id = $1::uuid
+        AND e.module_version = $2::text
+        AND e.module_version <> ''
+  )
+`
+
+type DeleteUnusedInfraVersionPricesParams struct {
+	ModuleID      string `json:"module_id"`
+	ModuleVersion string `json:"module_version"`
+}
+
+// DeleteUnusedInfraVersionPrices clears the stored prices of a version nobody has
+// used, so a version recorded again before its release takes the new declaration.
+// After the first use this deletes nothing.
+func (q *Queries) DeleteUnusedInfraVersionPrices(ctx context.Context, arg DeleteUnusedInfraVersionPricesParams) error {
+	_, err := q.db.Exec(ctx, deleteUnusedInfraVersionPrices, arg.ModuleID, arg.ModuleVersion)
+	return err
+}
+
 const insertUsageEvent = `-- name: InsertUsageEvent :execrows
 INSERT INTO ms_billing.usage_events (
     event_id, account_id, app_id, module_id, metric, kind, value, recorded_at,
@@ -1569,6 +1595,68 @@ func (q *Queries) ModuleInfraPriceCatalog(ctx context.Context, moduleIds []strin
 		return nil, err
 	}
 	return items, nil
+}
+
+const moduleVersionsWithInfraPrices = `-- name: ModuleVersionsWithInfraPrices :many
+SELECT module_version::text AS module_version
+FROM ms_billing.usage_events
+WHERE module_id = $1::uuid AND module_version <> ''
+UNION
+SELECT module_version FROM ms_billing.metric_version_prices
+WHERE module_id = $1::uuid AND module_version <> ''
+UNION
+SELECT module_version FROM ms_billing.infra_version_prices
+WHERE module_id = $1::uuid
+`
+
+// ModuleVersionsWithInfraPrices lists the versions of a module whose infra usage
+// may still be priced: any version with usage, with an own-meter price (044) or
+// with stored infra prices (100). SyncInfraPriceOverrides stores the live prices
+// for them before it changes those prices.
+func (q *Queries) ModuleVersionsWithInfraPrices(ctx context.Context, moduleID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, moduleVersionsWithInfraPrices, moduleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var module_version string
+		if err := rows.Scan(&module_version); err != nil {
+			return nil, err
+		}
+		items = append(items, module_version)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const storeInfraVersionPrices = `-- name: StoreInfraVersionPrices :exec
+INSERT INTO ms_billing.infra_version_prices (
+    module_id, module_version, metric, unit_price_micros
+)
+SELECT $1::uuid, version.name, sentinel.metric, own.unit_price_micros
+FROM unnest($2::text[]) AS version(name)
+CROSS JOIN ms_billing.metric_definitions sentinel
+LEFT JOIN ms_billing.metric_definitions own
+    ON own.module_id = $1::uuid AND own.metric = sentinel.metric
+WHERE sentinel.module_id = '00000000-0000-0000-0000-000000000000'
+ON CONFLICT (module_id, module_version, metric) DO NOTHING
+`
+
+type StoreInfraVersionPricesParams struct {
+	ModuleID       string   `json:"module_id"`
+	ModuleVersions []string `json:"module_versions"`
+}
+
+// StoreInfraVersionPrices stores the module's LIVE infra prices for the given
+// versions, one row per platform metric; NULL where the module has no price of
+// its own (migration 100). DO NOTHING: a price a version already has never moves.
+func (q *Queries) StoreInfraVersionPrices(ctx context.Context, arg StoreInfraVersionPricesParams) error {
+	_, err := q.db.Exec(ctx, storeInfraVersionPrices, arg.ModuleID, arg.ModuleVersions)
+	return err
 }
 
 const upsertInfraPriceOverride = `-- name: UpsertInfraPriceOverride :execrows

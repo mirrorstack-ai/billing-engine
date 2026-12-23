@@ -141,6 +141,7 @@ type fakeStore struct {
 	errUpsertDef          error
 	errUpsertVersionPrice error
 	errUpsertOverride     error
+	gotInfraPriceVersion  string // the version SyncInfraPriceOverrides stores prices for
 	errHistory            error
 	errVersion            error
 	errAppUsage           error
@@ -574,10 +575,11 @@ func (f *fakeStore) UpsertMetricVersionPrices(_ context.Context, prices []usage.
 // sentinel row errors (the real store's INSERT ... SELECT affects 0 rows), never
 // a silent write. The written rows key the REAL moduleID, so a test asserts
 // f.defs[defKey(module, metric)].
-func (f *fakeStore) SyncInfraPriceOverrides(_ context.Context, moduleID uuid.UUID, absorbAll bool, overrides []usage.InfraPriceOverride) error {
+func (f *fakeStore) SyncInfraPriceOverrides(_ context.Context, moduleID uuid.UUID, moduleVersion string, absorbAll bool, overrides []usage.InfraPriceOverride) error {
 	if f.errUpsertOverride != nil {
 		return f.errUpsertOverride // all-or-nothing: nothing is written on error
 	}
+	f.gotInfraPriceVersion = moduleVersion
 	sentinel := usage.PlatformInfraModuleID()
 	// Validate the whole batch first so a mid-batch miss writes nothing.
 	for _, o := range overrides {
@@ -2137,6 +2139,19 @@ func TestSetInfraPriceOverrides_WritesPriceOnlyRowInheritingKindUnit(t *testing.
 	// The sentinel base row is untouched (still the platform default price).
 	base := store.defs[defKey(usage.PlatformInfraModuleID(), "infra.compute.walltime.ms")]
 	require.Equal(t, int64(1), base.UnitPriceMicros, "sentinel base price unchanged")
+}
+
+func TestSetInfraPriceOverrides_StoresPricesForTheRecordedVersion(t *testing.T) {
+	// "vdev" is what api-platform sends for a dev tunnel (devMetricVersion in its
+	// metric_sync.go): edited in place, so its prices are not stored.
+	for sent, want := range map[string]string{"1.2.0": "1.2.0", "vdev": "", "": ""} {
+		store := newFakeStore()
+		_, err := newService(store).SetInfraPriceOverrides(context.Background(), usage.SetInfraPriceOverridesRequest{
+			ModuleID: uuid.New(), ModuleVersion: sent,
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, store.gotInfraPriceVersion, "sent %q", sent)
+	}
 }
 
 func TestSetInfraPriceOverrides_ZeroPriceIsFullAbsorb(t *testing.T) {

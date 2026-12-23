@@ -1004,6 +1004,10 @@ type InfraPriceOverride struct {
 // every version record, not only when the manifest happens to contain one.
 type SetInfraPriceOverridesRequest struct {
 	ModuleID uuid.UUID `json:"module_id"`
+	// ModuleVersion is the version being recorded. The resulting prices are stored
+	// with it, so its usage keeps them after a later publish (migration 100).
+	// Empty = nothing is stored for this call.
+	ModuleVersion string `json:"module_version,omitempty"`
 	// AbsorbAll is ms.AbsorbInfra(): pass EVERY platform infra metric through to
 	// the customer at 0, for a module that bills through its own meters and adds
 	// no infrastructure passthrough on top.
