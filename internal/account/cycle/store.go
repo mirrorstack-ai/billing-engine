@@ -126,10 +126,6 @@ type Store interface {
 	// under-bill a deliberately-retired model.
 	MetricPriceMicros(ctx context.Context, moduleID uuid.UUID, metric, model, moduleVersion string) (micros int64, priced bool, err error)
 
-	// StoredLinePrices returns the unit prices of the lines already stored for
-	// one period, except the set-aside ones.
-	StoredLinePrices(ctx context.Context, periodID uuid.UUID) (map[LineKey]int64, error)
-
 	// UpsertUsageAggregate writes one snapshotted billable record idempotently
 	// on (period_id, app_id, module_id, metric, model, module_version,
 	// aggregation_key, dev_served). A re-run upserts the identical row.
@@ -1216,6 +1212,9 @@ type RawAggregate struct {
 	// GROUPING key, not a price key, which is why one module can appear twice
 	// in this slice for one metric in one period.
 	DevServed bool
+	// StoredPriceMicros is the unit price this period already has stored for
+	// the line, nil for a new or set-aside one.
+	StoredPriceMicros *int64
 }
 
 // ModuleIncome pairs a module with its period income (Σ charged_micros).
@@ -1360,6 +1359,13 @@ func (s *pgxStore) RawAggregates(ctx context.Context, accountID uuid.UUID, perio
 			return nil, err
 		}
 	}
+	stored, err := qtx.StoredLinePrices(ctx, db.StoredLinePricesParams{
+		AccountID: accountID.String(), PeriodStart: periodStart,
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = stored
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

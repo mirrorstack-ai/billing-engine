@@ -831,10 +831,19 @@ func (q *Queries) RollupTimeWeightedKind(ctx context.Context, arg RollupTimeWeig
 }
 
 const storedLinePrices = `-- name: StoredLinePrices :many
-SELECT app_id, module_id, metric, model, module_version, kind, dev_served, unit_price_micros
+SELECT ua.app_id, ua.module_id, ua.metric, ua.model, ua.module_version, ua.kind,
+       ua.dev_served, ua.unit_price_micros
 FROM ms_billing.usage_aggregates ua
-WHERE period_id = $1::uuid
+JOIN ms_billing.billing_periods bp ON bp.id = ua.period_id
+WHERE ua.account_id = $1::uuid
+  AND bp.period_start = $2::timestamptz
+  AND (to_jsonb(ua) ->> 'set_aside') IS DISTINCT FROM 'true'
 `
+
+type StoredLinePricesParams struct {
+	AccountID   string    `json:"account_id"`
+	PeriodStart time.Time `json:"period_start"`
+}
 
 type StoredLinePricesRow struct {
 	AppID           string              `json:"app_id"`
@@ -847,10 +856,11 @@ type StoredLinePricesRow struct {
 	UnitPriceMicros int64               `json:"unit_price_micros"`
 }
 
-// StoredLinePrices returns the unit price each stored line of one period has
-// (billing-engine#219), read once by a re-run of a closed month.
-func (q *Queries) StoredLinePrices(ctx context.Context, periodID string) ([]StoredLinePricesRow, error) {
-	rows, err := q.db.Query(ctx, storedLinePrices, periodID)
+// StoredLinePrices returns the unit price of each stored line of one period
+// (billing-engine#219). A line that migration 099 marks set_aside has no real
+// price yet and is left out; to_jsonb reads the mark without requiring the column.
+func (q *Queries) StoredLinePrices(ctx context.Context, arg StoredLinePricesParams) ([]StoredLinePricesRow, error) {
+	rows, err := q.db.Query(ctx, storedLinePrices, arg.AccountID, arg.PeriodStart)
 	if err != nil {
 		return nil, err
 	}

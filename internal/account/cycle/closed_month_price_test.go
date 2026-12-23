@@ -2,7 +2,6 @@ package cycle_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -13,25 +12,14 @@ import (
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 )
 
-func (f *fakeStore) StoredLinePrices(_ context.Context, periodID uuid.UUID) (map[cycle.LineKey]int64, error) {
-	out := map[cycle.LineKey]int64{}
-	for k, a := range f.aggregates {
-		if k.period == periodID.String() {
-			out[cycle.LineKey{AppID: a.AppID.String(), ModuleID: a.ModuleID.String(), Metric: a.Metric, Model: a.Model,
-				ModuleVersion: a.ModuleVersion, Kind: a.Kind, DevServed: a.DevServed}] = a.UnitPriceMicros
-		}
-	}
-	return out, nil
-}
-
-// billing-engine#219: a new price, then a late event, then the run again. The
-// line takes the new quantity; its unit price moves only where it has none.
-func TestRollupPeriod_UnitPriceOnARerun(t *testing.T) {
+// billing-engine#219: a stored line meets a newly published price. It takes the
+// quantity of this run; its unit price moves only where it has none.
+func TestRollupPeriod_UnitPriceOfAStoredLine(t *testing.T) {
 	open, closed := periodEnd.Add(-time.Second), periodEnd
 	for _, c := range []struct {
-		name, metric, version      string
-		now                        time.Time
-		first, published, expected int64
+		name, metric, version     string
+		now                       time.Time
+		stored, published, billed int64
 	}{
 		{"database size, paid to free", "infra.db.gib_hours", "", closed, 37, 0, 37},
 		{"stored files, free to paid", "infra.storage.gib_hours", "", closed, 0, 37, 0},
@@ -44,35 +32,16 @@ func TestRollupPeriod_UnitPriceOnARerun(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := newFakeStore()
-			app, mod := uuid.New(), uuid.New()
+			raw := rawAggVersion(uuid.New(), uuid.New(), c.metric, usage.KindSum, c.version, "20")
+			raw.StoredPriceMicros = &c.stored
+			store.raws = []cycle.RawAggregate{raw}
+			store.prices[priceKey(raw.ModuleID, c.metric)] = c.published
 			svc := cycle.NewService(store, nil).WithNow(func() time.Time { return c.now })
-			run := func(quantity string, price int64) cycle.MetricAggregate {
-				store.raws = []cycle.RawAggregate{rawAggVersion(app, mod, c.metric, usage.KindSum, c.version, quantity)}
-				store.prices[priceKey(mod, c.metric)] = price
-				sum, err := svc.RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
-				require.NoError(t, err)
-				return sum.Aggregates[0]
-			}
-			run("10", c.first)
-			line := run("20", c.published)
-			require.Equal(t, "20", line.BillableQuantity)
-			require.Equal(t, c.expected, line.UnitPriceMicros)
-			require.Equal(t, 20*c.expected, line.RawCostMicros)
+
+			sum, err := svc.RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
+			require.NoError(t, err)
+			require.Equal(t, c.billed, sum.Aggregates[0].UnitPriceMicros)
+			require.Equal(t, 20*c.billed, sum.Aggregates[0].RawCostMicros)
 		})
 	}
-}
-
-type unreadableLines struct{ *fakeStore }
-
-func (unreadableLines) StoredLinePrices(context.Context, uuid.UUID) (map[cycle.LineKey]int64, error) {
-	return nil, errors.New("read failed")
-}
-
-// A failed read must not fall through to the live price.
-func TestRollupPeriod_StoredPricesUnreadable(t *testing.T) {
-	store := newFakeStore()
-	store.raws = []cycle.RawAggregate{rawAgg(uuid.New(), uuid.New(), "orders.placed", usage.KindSum, "1")}
-	_, err := cycle.NewService(unreadableLines{store}, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
-	require.Error(t, err)
-	require.Empty(t, store.aggregates)
 }

@@ -540,13 +540,6 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 		PeriodID:   periodID,
 		Aggregates: make([]MetricAggregate, 0, len(raws)),
 	}
-	// A closed month keeps the stored price of its lines (closed_month.go).
-	var kept map[LineKey]int64
-	if !s.nowFn().Before(periodEnd) {
-		if kept, err = s.store.StoredLinePrices(ctx, periodID); err != nil {
-			return nil, billing.Internal("read stored line prices failed", err)
-		}
-	}
 	for _, raw := range raws {
 		// Resolve the per-unit price by (module, metric, model, module_version):
 		// task GPU usage resolves its exact admitted model first and never falls
@@ -556,7 +549,7 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 		// metric_model_prices, with the catalog row as fallback; every other
 		// metric carries model="" → resolved straight from the catalog
 		// (migration 018).
-		priceMicros, priced, err := s.linePrice(ctx, kept, raw)
+		priceMicros, priced, err := s.linePrice(ctx, !s.nowFn().Before(periodEnd), raw)
 		if err != nil {
 			if errors.Is(err, ErrTaskGPUModelPrice) {
 				return nil, billing.Internal("infra.task.gpu.hours requires an admitted model with a positive active exact price; refusing every fallback for model "+raw.Model, err)

@@ -555,9 +555,14 @@ DO UPDATE SET
     platform_take_micros  = EXCLUDED.platform_take_micros,
     developer_owed_micros = EXCLUDED.developer_owed_micros;
 
--- StoredLinePrices returns the unit price each stored line of one period has
--- (billing-engine#219), read once by a re-run of a closed month.
+-- StoredLinePrices returns the unit price of each stored line of one period
+-- (billing-engine#219). A line that migration 099 marks set_aside has no real
+-- price yet and is left out; to_jsonb reads the mark without requiring the column.
 -- name: StoredLinePrices :many
-SELECT app_id, module_id, metric, model, module_version, kind, dev_served, unit_price_micros
+SELECT ua.app_id, ua.module_id, ua.metric, ua.model, ua.module_version, ua.kind,
+       ua.dev_served, ua.unit_price_micros
 FROM ms_billing.usage_aggregates ua
-WHERE period_id = @period_id::uuid;
+JOIN ms_billing.billing_periods bp ON bp.id = ua.period_id
+WHERE ua.account_id = @account_id::uuid
+  AND bp.period_start = @period_start::timestamptz
+  AND (to_jsonb(ua) ->> 'set_aside') IS DISTINCT FROM 'true';
