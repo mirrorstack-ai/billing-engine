@@ -34,11 +34,19 @@ type fakeCF struct {
 	// double2 yet.
 	requestsByStart map[time.Time][]cloudflare.RequestRow
 	requestErr      error
+	// failEgress / failRequest fail that many queries of the hour starting
+	// at the key.
+	failEgress  map[time.Time]int
+	failRequest map[time.Time]int
 }
 
 func (f *fakeCF) QueryRequestWindow(_ context.Context, _ string, start, _ time.Time) ([]cloudflare.RequestRow, error) {
 	if f.requestErr != nil {
 		return nil, f.requestErr
+	}
+	if f.failRequest[start] > 0 {
+		f.failRequest[start]--
+		return nil, errors.New("request query failed")
 	}
 	return f.requestsByStart[start], nil
 }
@@ -49,7 +57,15 @@ func (f *fakeCF) QueryEgressWindow(_ context.Context, datasetName string, start,
 	if f.err != nil {
 		return nil, f.err
 	}
-	return f.rowsByStart[start], nil
+	if end.Sub(start) == time.Hour && f.failEgress[start] > 0 {
+		f.failEgress[start]--
+		return nil, errors.New("egress query failed")
+	}
+	var rows []cloudflare.EgressRow
+	for t := start; t.Before(end); t = t.Add(time.Hour) {
+		rows = append(rows, f.rowsByStart[t]...)
+	}
+	return rows, nil
 }
 
 // --- fake usage.Store -----------------------------------------------------
@@ -60,9 +76,12 @@ func (f *fakeCF) QueryEgressWindow(_ context.Context, datasetName string, start,
 // platform-owned), so LookupMetricDefinition is unused by this path.
 
 type fakeStore struct {
-	events      map[string]usage.UsageEvent // event_id → event (idempotency)
-	insertErr   error                       // if set, InsertUsageEvent fails for failEventID only
-	failEventID string                      // the one event_id whose insert errors (per-row RowErrors path)
+	now         time.Time                    // the clock of the running sweep
+	refuse      func(usage.UsageEvent) error // a non-nil answer refuses the insert
+	ingested    map[string]time.Time         // event_id -> when it was stored
+	events      map[string]usage.UsageEvent  // event_id → event (idempotency)
+	insertErr   error                        // if set, InsertUsageEvent fails for failEventID only
+	failEventID string                       // the one event_id whose insert errors (per-row RowErrors path)
 }
 
 func newFakeStore() *fakeStore {
@@ -70,12 +89,21 @@ func newFakeStore() *fakeStore {
 }
 
 func (f *fakeStore) InsertUsageEvent(_ context.Context, ev usage.UsageEvent) (bool, error) {
+	if f.refuse != nil {
+		if err := f.refuse(ev); err != nil {
+			return false, err
+		}
+	}
 	if f.insertErr != nil && ev.EventID == f.failEventID {
 		return false, f.insertErr // simulate a transient DB error for one row
 	}
 	if _, exists := f.events[ev.EventID]; exists {
 		return false, nil // ON CONFLICT(event_id) DO NOTHING
 	}
+	if f.ingested == nil {
+		f.ingested = map[string]time.Time{}
+	}
+	f.ingested[ev.EventID] = f.now
 	f.events[ev.EventID] = ev
 	return true, nil
 }
@@ -219,7 +247,7 @@ func TestSyncEgress_AggregatesRowsIntoRecordInfraUsage(t *testing.T) {
 	}}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.False(t, res.Failed)
 	require.Equal(t, 2, res.Recorded)
 	require.Equal(t, 2, len(store.events))
@@ -253,13 +281,13 @@ func TestSyncEgress_DeterministicEventIDIsIdempotent(t *testing.T) {
 	store := newFakeStore()
 	svc := newSvc(store)
 
-	first := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, at)
+	first := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, history(store), at)
 	require.Equal(t, 1, first.Recorded)
 	require.Equal(t, 0, first.Deduped)
 
 	// Re-run the SAME window: deterministic event_id → ON CONFLICT dedupes,
 	// nothing double-recorded.
-	second := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, at)
+	second := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, history(store), at)
 	require.Equal(t, 0, second.Recorded)
 	require.Equal(t, 1, second.Deduped)
 	require.Equal(t, 1, len(store.events), "re-run must not double-write")
@@ -282,7 +310,7 @@ func TestEgressEventID_StableAndDistinct(t *testing.T) {
 
 func TestSyncEgress_OnlyClosedWindowsQueried(t *testing.T) {
 	cf := &fakeCF{rowsByStart: map[time.Time][]cloudflare.EgressRow{}}
-	syncEgress(context.Background(), newSvc(newFakeStore()), cf, at)
+	syncEgress(context.Background(), newSvc(newFakeStore()), cf, history(newFakeStore()), at)
 
 	require.Equal(t, egressDataset, cf.dataset)
 	require.Len(t, cf.queried, lookbackHours)
@@ -313,7 +341,7 @@ func TestSyncEgress_SkipsUnparseableAppID(t *testing.T) {
 	}}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.False(t, res.Failed)
 	require.Equal(t, 3, res.Skipped)
 	require.Equal(t, 1, res.Recorded)
@@ -335,7 +363,7 @@ func TestSyncEgress_RowErrorIsNonFatal(t *testing.T) {
 	store.insertErr = errors.New("transient db error")
 	store.failEventID = egressEventID(cdnEgressMetric, bad, mod, win)
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	// A per-row RecordInfraUsage error is logged + counted but never aborts the
 	// sweep — the run is NOT marked Failed and the good row still records.
 	require.False(t, res.Failed)
@@ -350,7 +378,7 @@ func TestSyncEgress_CFQueryErrorFailsCleanly(t *testing.T) {
 	cf := &fakeCF{err: wantErr}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.True(t, res.Failed)
 	require.ErrorIs(t, res.Err, wantErr)
 	// Abort on the FIRST window's error — no partial double-write.
@@ -370,7 +398,7 @@ func TestSyncEgress_SSRRowRecordsUnderNewMetricInGiB(t *testing.T) {
 	}}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.False(t, res.Failed)
 	require.Equal(t, 1, res.Recorded)
 	require.Equal(t, 1, len(store.events))
@@ -403,7 +431,7 @@ func TestSyncEgress_StaticFileRowsRecordUnderTheCDNKeyInGiB(t *testing.T) {
 	}}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.False(t, res.Failed)
 	require.Equal(t, 3, res.Recorded)
 	require.Equal(t, 3, len(store.events))
@@ -443,7 +471,7 @@ func TestSyncEgress_SSRAndStaticEventIDsNeverCollide(t *testing.T) {
 	store := newFakeStore()
 	svc := newSvc(store)
 
-	first := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, at)
+	first := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, history(store), at)
 	require.Equal(t, 2, first.Recorded)
 	require.Equal(t, 0, first.Deduped)
 	require.Equal(t, 2, len(store.events), "the static and ssr rows must record as TWO distinct events")
@@ -456,7 +484,7 @@ func TestSyncEgress_SSRAndStaticEventIDsNeverCollide(t *testing.T) {
 
 	// Re-run the SAME window: both dedupe via ON CONFLICT, neither
 	// double-records, and no cross-metric collision is introduced.
-	second := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, at)
+	second := syncEgress(context.Background(), svc, &fakeCF{rowsByStart: rows}, history(store), at)
 	require.Equal(t, 0, second.Recorded)
 	require.Equal(t, 2, second.Deduped)
 	require.Equal(t, 2, len(store.events), "re-run must not double-write either metric")
@@ -498,7 +526,7 @@ func TestSyncEgress_RequestPassFoldsTiersPerAppAndBillsPer1k(t *testing.T) {
 	}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.False(t, res.Failed)
 	require.Equal(t, 6, res.RequestRows)
 	require.Equal(t, 3, res.RequestSkipped, "dev, pre-#58 and unattributable rows")
@@ -516,7 +544,7 @@ func TestSyncEgress_RequestPassFoldsTiersPerAppAndBillsPer1k(t *testing.T) {
 	require.InDelta(t, 0.4, r2.Value, 1e-9, "400 / 1000 — the r2-hit rows only")
 
 	// Idempotent: the same window again dedupes both.
-	again := syncEgress(context.Background(), newSvc(store), cf, at)
+	again := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.Equal(t, 0, again.RequestRecorded)
 	require.Equal(t, 2, again.Deduped)
 	require.Equal(t, 2, len(store.events))
@@ -526,14 +554,14 @@ func TestSyncEgress_RequestPassFoldsTiersPerAppAndBillsPer1k(t *testing.T) {
 	cf2 := &fakeCF{rowsByStart: map[time.Time][]cloudflare.EgressRow{}, requestsByStart: map[time.Time][]cloudflare.RequestRow{
 		win: {{AppID: app.String(), ModuleID: "m", Tier: "edge-hit", Stage: "prod", Requests: 250}},
 	}}
-	res2 := syncEgress(context.Background(), newSvc(store2), cf2, at)
+	res2 := syncEgress(context.Background(), newSvc(store2), cf2, history(store2), at)
 	require.Equal(t, 1, res2.RequestRecorded)
 	_, hasR2 := store2.events[egressEventID(cdnR2ReadMetric, app, "m", win)]
 	require.False(t, hasR2)
 	require.InDelta(t, 0.25, store2.events[egressEventID(cdnRequestMetric, app, "m", win)].Value, 1e-9)
 
 	cf3 := &fakeCF{rowsByStart: map[time.Time][]cloudflare.EgressRow{}, requestErr: errors.New("cf down")}
-	res3 := syncEgress(context.Background(), newSvc(newFakeStore()), cf3, at)
+	res3 := syncEgress(context.Background(), newSvc(newFakeStore()), cf3, history(newFakeStore()), at)
 	require.True(t, res3.Failed, "a request query failure aborts the sweep like an egress one")
 }
 
@@ -561,7 +589,7 @@ func TestSyncEgress_ModuleEgressIsAttributedToTheModule(t *testing.T) {
 	}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.False(t, res.Failed)
 	require.Equal(t, 0, res.RowErrors)
 
@@ -619,10 +647,10 @@ func TestSyncEgress_LogsOneInfoLinePerRowWithModuleID(t *testing.T) {
 	}}}
 	store := newFakeStore()
 
-	res := syncEgress(context.Background(), newSvc(store), cf, at)
+	res := syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 	require.Equal(t, 1, res.Skipped)
 	// Re-run: the same rows now dedupe.
-	syncEgress(context.Background(), newSvc(store), cf, at)
+	syncEgress(context.Background(), newSvc(store), cf, history(store), at)
 
 	var rowLines []string
 	for _, l := range strings.Split(logs.String(), "\n") {
