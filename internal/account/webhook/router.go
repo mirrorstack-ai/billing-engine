@@ -256,11 +256,12 @@ type ChargeRetriever interface {
 	RetrieveCharge(ctx context.Context, chargeID string) (billingstripe.ChargeCardRef, error)
 }
 
-// DefaultPMSetter sets a Stripe Customer's invoice-settings default
-// payment method. Narrow on purpose (the Router only needs this one
-// Stripe write for the first-card-bind default sync); *billingstripe.realClient
-// satisfies it structurally, tests pass a fake.
+// DefaultPMSetter sets and reads a Stripe Customer's invoice-settings default
+// payment method. Narrow on purpose (the Router only needs the write of the
+// first-card-bind default sync and the read behind customer.updated);
+// *billingstripe.realClient satisfies it structurally, tests pass a fake.
 type DefaultPMSetter interface {
+	GetCustomer(ctx context.Context, stripeCustomerID string) (*stripego.Customer, error)
 	SetDefaultPaymentMethod(ctx context.Context, stripeCustomerID, stripePaymentMethodID string) error
 }
 
@@ -495,7 +496,8 @@ func (r *Router) ProcessTrusted(ctx context.Context, event stripego.Event) Resul
 // establishing that event is authentic before calling this.
 func (r *Router) processVerifiedEvent(ctx context.Context, event stripego.Event) Result {
 	// Before anything is stored. 200, because another delivery of the same
-	// event can never be right either. The message is what an alarm matches.
+	// event can never be right either. The message is a fixed string, so that a
+	// log alarm can match it.
 	if r.livemode != nil && event.Livemode != *r.livemode {
 		r.log.ErrorContext(ctx, "webhook livemode mismatch", "event_id", event.ID, "type", event.Type,
 			"event_livemode", event.Livemode, "expected_livemode", *r.livemode)

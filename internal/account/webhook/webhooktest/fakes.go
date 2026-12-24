@@ -9,6 +9,7 @@ package webhooktest
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"time"
@@ -282,11 +283,15 @@ func (s *FakeStore) FlagPaymentMethodFraud(_ context.Context, stripeCustomerID, 
 // webhook.DefaultPMSetter. Refs maps a charge id to the card ref it resolves
 // to; Err forces a retrieve failure. A charge id absent from Refs resolves to
 // the zero ChargeCardRef (empty pm+fingerprint — the non-card / drift path).
+// CustomerDefaults maps a customer id to its default card at Stripe.
 type FakeChargeRetriever struct {
 	Refs          map[string]billingstripe.ChargeCardRef
 	Err           error
 	DefaultsSet   []string
 	ErrSetDefault error
+
+	CustomerDefaults map[string]string
+	ErrGetCustomer   error
 }
 
 func (f *FakeChargeRetriever) RetrieveCharge(_ context.Context, chargeID string) (billingstripe.ChargeCardRef, error) {
@@ -294,6 +299,27 @@ func (f *FakeChargeRetriever) RetrieveCharge(_ context.Context, chargeID string)
 		return billingstripe.ChargeCardRef{}, f.Err
 	}
 	return f.Refs[chargeID], nil
+}
+
+// GetCustomer answers as Stripe does for a Customer read, where the default card
+// is a plain id (docs.stripe.com/api/customers/object).
+func (f *FakeChargeRetriever) GetCustomer(_ context.Context, customerID string) (*stripego.Customer, error) {
+	if f.ErrGetCustomer != nil {
+		return nil, f.ErrGetCustomer
+	}
+	var defaultPM any
+	if id := f.CustomerDefaults[customerID]; id != "" {
+		defaultPM = id
+	}
+	raw, err := json.Marshal(map[string]any{
+		"id": customerID, "object": "customer",
+		"invoice_settings": map[string]any{"default_payment_method": defaultPM},
+	})
+	if err != nil {
+		return nil, err
+	}
+	customer := &stripego.Customer{}
+	return customer, json.Unmarshal(raw, customer)
 }
 
 func (f *FakeChargeRetriever) SetDefaultPaymentMethod(_ context.Context, customerID, paymentMethodID string) error {
