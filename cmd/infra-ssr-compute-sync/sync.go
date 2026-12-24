@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
 	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
 	"github.com/google/uuid"
 
+	"github.com/mirrorstack-ai/billing-engine/internal/account/catchup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 	"github.com/mirrorstack-ai/billing-engine/internal/shared/awslambdainv"
 )
@@ -23,14 +26,18 @@ const (
 )
 
 // ssrLookbackHours mirrors infra-egress-sync's lookbackHours contract: each
-// run sweeps the last N CLOSED hour windows (after the propagationLag
-// margin), so a missed/late run catches up and the deterministic event_id
-// makes the overlap a no-op.
+// run sweeps at least the last N CLOSED hour windows (after the propagationLag
+// margin), so an earlier partial failure is repaired and the deterministic
+// event_id makes the overlap a no-op. After a longer gap a run goes back to
+// the newest stored hour (package catchup).
 //
 // SAFE SCHEDULE INTERVAL: same constraint as egress — the EventBridge
 // schedule MUST be <= ssrLookbackHours-1 hours (hourly, per the design doc's
 // CDK snippet), kept in sync with the IaC.
 const ssrLookbackHours = 3
+
+// ssrMetrics are the metrics only this puller records.
+var ssrMetrics = []string{ssrGBSecondsMetric, ssrRequestCountMetric}
 
 // lambdaLister is the AWS Lambda inventory surface the sync job depends on.
 // awslambdainv.Client satisfies this; tests use a fake.
@@ -55,7 +62,8 @@ type ssrSyncResult struct {
 	Recorded    int  // events newly inserted
 	Deduped     int  // events that hit ON CONFLICT (already recorded)
 	RowErrors   int  // per-row RecordInfraUsage errors (logged, non-fatal)
-	Failed      bool // ListFunctions (enumeration) failed — no inventory, nothing else can proceed
+	Refused     int  // of RowErrors, rows the database refuses for good
+	Failed      bool // nothing could be read (inventory, stored hours), or a gap hour was not finished
 	Err         error
 }
 
@@ -106,7 +114,10 @@ func allWindowsConfirmedIdle(ctx context.Context, idle idleChecker, fn awslambda
 // (design doc §8 MEDIUM "fatal-whole-run doesn't scale with inventory" — the
 // fix egress's smaller usage-bounded row set didn't need). A per-row
 // RecordInfraUsage error is logged + counted, never aborts the batch.
-func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, querier metricsQuerier, idle idleChecker, at time.Time) ssrSyncResult {
+//
+// After a gap (the newest stored hour is older than the lookback) the run goes
+// hour by hour from that hour: see catchUp.
+func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, querier metricsQuerier, idle idleChecker, history catchup.History, at time.Time) ssrSyncResult {
 	var res ssrSyncResult
 
 	fns, err := lister.ListSSRFunctions(ctx)
@@ -119,10 +130,32 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 	res.Functions = len(fns)
 
 	windows := closedHourWindowsWithLag(at, ssrLookbackHours, propagationLag)
-	res.Windows = len(windows)
 	if len(fns) == 0 || len(windows) == 0 {
+		res.Windows = len(windows)
 		return res
 	}
+
+	newest, err := history.NewestHour(ctx, ssrMetrics)
+	if err != nil {
+		// Reading the normal hours anyway would move the newest stored hour
+		// past a gap, and the gap would never be read.
+		slog.ErrorContext(ctx, "ssr-compute-sync: newest stored hour lookup failed", "error", err)
+		res.Failed = true
+		res.Err = err
+		return res
+	}
+	end := windows[len(windows)-1].end
+	from, gap := catchup.Start(end, ssrLookbackHours, newest)
+	if gap {
+		slog.WarnContext(ctx, "ssr-compute-sync: catching up after a gap", "from", from, "to", end)
+		windows = closedHourWindowsWithLag(at, int(end.Sub(from)/time.Hour), propagationLag)
+		res.Windows = len(windows)
+		// No idle pre-filter here: it reads the hour before, which this run
+		// has just written, and would skip the next hour for good.
+		catchUp(ctx, svc, querier, fns, history, at, windows, &res)
+		return res
+	}
+	res.Windows = len(windows)
 
 	eligible := make([]awslambdainv.SSRFunction, 0, len(fns))
 	for _, fn := range fns {
@@ -133,7 +166,55 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 		eligible = append(eligible, fn)
 	}
 
-	for _, batch := range batchFunctions(eligible, ssrFunctionBatchSize) {
+	sweep(ctx, svc, querier, eligible, windows, &res)
+	return res
+}
+
+// catchUp records the hours of a gap, oldest first. An hour with a failed part
+// (a batch, a function not Complete, a row) is tried again; its other parts are
+// stored either way. If the part still fails, the run stops there, so that the
+// next run begins with the same hour, until it has waited catchup.MaxWait:
+// then it logs the missing part and goes on, and does not wait again in this
+// run (a part that fails for good would otherwise cost a day for every hour).
+// A run with an unfinished hour ends with an error.
+func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fns []awslambdainv.SSRFunction, history catchup.History, at time.Time, windows []hourWindow, res *ssrSyncResult) {
+	failures := func() int { return res.BatchErrors + res.NotReady + res.RowErrors - res.Refused }
+	waited := false
+	for _, w := range windows {
+		done := false
+		batchErrors := res.BatchErrors
+		for try := 0; try < catchup.Tries && !done; try++ {
+			before := failures()
+			sweep(ctx, svc, querier, fns, []hourWindow{w}, res)
+			done = failures() == before
+		}
+		if done {
+			// A batch that succeeded on a later try must not fail the run.
+			res.BatchErrors = batchErrors
+			continue
+		}
+
+		res.Failed = true
+		if res.Err == nil {
+			res.Err = fmt.Errorf("infra-ssr-compute-sync: hour %s is not complete", w.start.Format(time.RFC3339))
+		}
+		if !waited {
+			since, err := history.WaitingSince(ctx, ssrMetrics, w.start)
+			if err != nil || !catchup.MayPass(at, since) {
+				slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an unfinished hour",
+					"window_start", w.start, "error", errors.Join(res.Err, err))
+				return
+			}
+			waited = true
+		}
+		slog.ErrorContext(ctx, "ssr-compute-sync: usage MISSING: going on past an unfinished hour",
+			"window_start", w.start, "window_end", w.end)
+	}
+}
+
+// sweep reads windows for fns in batches and records what is Complete.
+func sweep(ctx context.Context, svc *usage.Service, querier metricsQuerier, fns []awslambdainv.SSRFunction, windows []hourWindow, res *ssrSyncResult) {
+	for _, batch := range batchFunctions(fns, ssrFunctionBatchSize) {
 		res.Batches++
 		rows, notReady, err := queryBatch(ctx, querier, batch, windows)
 		res.NotReady += notReady
@@ -149,11 +230,9 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 		}
 
 		for _, row := range rows {
-			recordSSRWindow(ctx, svc, row, &res)
+			recordSSRWindow(ctx, svc, row, res)
 		}
 	}
-
-	return res
 }
 
 // recordSSRWindow prices one (function, window) usage row into the two SSR
@@ -177,6 +256,9 @@ func recordSSRWindow(ctx context.Context, svc *usage.Service, row ssrWindowUsage
 		})
 		if err != nil {
 			res.RowErrors++
+			if catchup.Refused(err) {
+				res.Refused++
+			}
 			slog.ErrorContext(ctx, "ssr-compute-sync: record infra usage failed",
 				"function_name", row.Function.FunctionName, "metric", metric,
 				"window_start", row.WindowStart, "value", value, "error", err)

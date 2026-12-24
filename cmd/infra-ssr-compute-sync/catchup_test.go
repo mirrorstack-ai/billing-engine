@@ -1,0 +1,230 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mirrorstack-ai/billing-engine/internal/shared/awslambdainv"
+)
+
+// storeHistory answers catchup.History from the fake store, the way PgHistory
+// answers it from ms_billing.usage_events.
+type storeHistory struct {
+	store *fakeStore
+	err   error
+}
+
+func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time, error) {
+	var newest time.Time
+	for _, ev := range h.store.events {
+		if slices.Contains(metrics, ev.Metric) && ev.RecordedAt.After(newest) {
+			newest = ev.RecordedAt
+		}
+	}
+	return newest, h.err
+}
+
+func (h storeHistory) WaitingSince(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
+	var first, last time.Time
+	for id, ev := range h.store.events {
+		if !slices.Contains(metrics, ev.Metric) {
+			continue
+		}
+		in := h.store.ingested[id]
+		if in.After(last) {
+			last = in
+		}
+		if ev.RecordedAt.Equal(hour) && (first.IsZero() || in.Before(first)) {
+			first = in
+		}
+	}
+	if first.IsZero() {
+		return last, h.err
+	}
+	return first, h.err
+}
+
+func history(store *fakeStore) storeHistory { return storeHistory{store: store} }
+
+// hourlyQuerier answers like CloudWatch GetMetricData for a 3600 s period: one
+// Complete result per query id, with a datapoint only for an hour that had
+// invocations (see correlateResults).
+type hourlyQuerier struct {
+	// quietUntil: functions have no datapoint before this hour.
+	quietUntil time.Time
+	// partial answers PartialData for one function in the hour at the key.
+	partial map[time.Time]string
+	// failures fails that many calls for the hour at the key.
+	failures map[time.Time]int
+	asked    [][2]time.Time
+}
+
+func (q *hourlyQuerier) GetMetricData(_ context.Context, queries []cwtypes.MetricDataQuery, start, end time.Time) ([]cwtypes.MetricDataResult, error) {
+	q.asked = append(q.asked, [2]time.Time{start, end})
+	if q.failures[start] > 0 {
+		q.failures[start]--
+		return nil, errors.New("throttled")
+	}
+	var out []cwtypes.MetricDataResult
+	for _, query := range queries {
+		res := cwtypes.MetricDataResult{Id: query.Id, StatusCode: cwtypes.StatusCodeComplete}
+		name := aws.ToString(query.MetricStat.Metric.Dimensions[0].Value)
+		if q.partial[start] == name {
+			res.StatusCode = cwtypes.StatusCodePartialData
+		}
+		for t := start; t.Before(end); t = t.Add(time.Hour) {
+			if t.Before(q.quietUntil) {
+				continue
+			}
+			value := 1000.0 // invocations
+			if strings.HasPrefix(aws.ToString(query.Id), "d") {
+				value = 5000 // ms
+			}
+			res.Timestamps = append(res.Timestamps, t)
+			res.Values = append(res.Values, value)
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+var (
+	fnA = testFn("ms-apphost-a", 512)
+	fnB = testFn("ms-apphost-b", 512)
+)
+
+// base is the top of the hour of the last run before each gap.
+var base = time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
+
+func hour(n int) time.Time { return base.Add(time.Duration(n) * time.Hour) }
+
+// runAt is one scheduled run, 17 minutes after the top of hour n.
+func runAt(store *fakeStore, q *hourlyQuerier, n int) ssrSyncResult {
+	store.now = hour(n).Add(17 * time.Minute)
+	lister := &fakeLister{fns: []awslambdainv.SSRFunction{fnA, fnB}}
+	return syncSSR(context.Background(), newSvc(store), lister, q, &storeBackedIdle{store: store}, history(store), store.now)
+}
+
+func requestsOf(store *fakeStore, fn awslambdainv.SSRFunction, n int) (float64, bool) {
+	ev, ok := store.events[ssrEventID(ssrRequestCountMetric, fn.AppID, fn.Env, hour(n))]
+	return ev.Value, ok
+}
+
+func stored(store *fakeStore, fn awslambdainv.SSRFunction, n int) bool {
+	_, ok := requestsOf(store, fn, n)
+	return ok
+}
+
+func TestCatchUp_StoresEveryHourOfATenHourGap(t *testing.T) {
+	store := newFakeStore()
+	// Both functions are idle until the sixth missing hour: the idle
+	// pre-filter must not drop the hour they wake in.
+	q := &hourlyQuerier{quietUntil: hour(5)}
+	require.False(t, runAt(store, q, 0).Failed)
+
+	res := runAt(store, q, 10)
+
+	require.False(t, res.Failed, res.Err)
+	for n := -3; n <= 9; n++ {
+		got, ok := requestsOf(store, fnA, n)
+		require.True(t, ok, "hour %d", n)
+		assert.Equal(t, n >= 5, got > 0, "hour %d", n)
+	}
+}
+
+func TestCatchUp_NextRunBeginsWithTheUnfinishedHour(t *testing.T) {
+	for name, breakHour4 := range map[string]func(*hourlyQuerier){
+		"batch error":  func(q *hourlyQuerier) { q.failures = map[time.Time]int{hour(4): 3} },
+		"partial data": func(q *hourlyQuerier) { q.partial = map[time.Time]string{hour(4): fnA.FunctionName} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore()
+			q := &hourlyQuerier{}
+			require.False(t, runAt(store, q, 0).Failed)
+			breakHour4(q)
+
+			res := runAt(store, q, 10)
+
+			require.True(t, res.Failed)
+			assert.False(t, stored(store, fnA, 4))
+			assert.False(t, stored(store, fnA, 5), "the run stops at the unfinished hour")
+
+			q.partial = nil
+			res = runAt(store, q, 11)
+
+			require.False(t, res.Failed, res.Err)
+			for n := 4; n <= 10; n++ {
+				assert.True(t, stored(store, fnA, n), "hour %d", n)
+				assert.True(t, stored(store, fnB, n), "hour %d", n)
+			}
+		})
+	}
+}
+
+func TestCatchUp_GoesOnAfterADayAtOneHour(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.partial = map[time.Time]string{hour(4): fnA.FunctionName}
+
+	for n := 10; n < 34; n++ {
+		require.True(t, runAt(store, q, n).Failed)
+		require.True(t, stored(store, fnB, 4), "the other parts of the hour are stored")
+		require.False(t, stored(store, fnB, 5), "run at hour %d", n)
+	}
+	res := runAt(store, q, 34)
+
+	assert.True(t, res.Failed, "a run that leaves a part out ends with an error")
+	for n := 5; n <= 33; n++ {
+		assert.True(t, stored(store, fnA, n), "hour %d", n)
+	}
+	assert.False(t, stored(store, fnA, 4))
+}
+
+func TestCatchUp_APassingFailureIsTriedAgainInTheSameRun(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.failures = map[time.Time]int{hour(4): 2}
+
+	res := runAt(store, q, 10)
+
+	require.False(t, res.Failed, res.Err)
+	assert.Zero(t, res.BatchErrors, "the handler returns an error for any batch error left")
+	assert.True(t, stored(store, fnA, 9))
+}
+
+func TestCatchUp_WithoutAGapARunAsksForTheSameThreeHours(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+
+	for _, n := range []int{1, 3} {
+		q.asked = nil
+		require.False(t, runAt(store, q, n).Failed)
+		assert.Equal(t, [][2]time.Time{{hour(n - 3), hour(n)}}, q.asked, "run at hour %d", n)
+	}
+}
+
+func TestCatchUp_UnknownProgressStoresNothing(t *testing.T) {
+	store := newFakeStore()
+	h := history(store)
+	h.err = errors.New("database is down")
+	q := &hourlyQuerier{}
+
+	res := syncSSR(context.Background(), newSvc(store), &fakeLister{fns: []awslambdainv.SSRFunction{fnA}}, q,
+		&fakeIdle{}, h, hour(0))
+
+	assert.True(t, res.Failed)
+	assert.Empty(t, q.asked)
+	assert.Empty(t, store.events)
+}

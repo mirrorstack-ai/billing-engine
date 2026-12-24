@@ -55,6 +55,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/catchup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
@@ -67,16 +68,16 @@ import (
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	svc, lister, querier, idle := buildDeps()
+	svc, lister, querier, idle, history := buildDeps()
 
 	if config.IsLambda() {
-		lambda.Start(handler(svc, lister, querier, idle))
+		lambda.Start(handler(svc, lister, querier, idle, history))
 		return
 	}
 
 	// Local one-shot run: sweep the closed windows ending at the current
 	// hour (minus the propagation-lag margin), then exit.
-	res := syncSSR(context.Background(), svc, lister, querier, idle, time.Now().UTC())
+	res := syncSSR(context.Background(), svc, lister, querier, idle, history, time.Now().UTC())
 	logResult(context.Background(), "infra-ssr-compute-sync local run complete", res)
 	if res.Failed {
 		os.Exit(1)
@@ -86,7 +87,7 @@ func main() {
 // buildDeps wires the pgxpool-backed usage.Service, the AWS Lambda/CloudWatch
 // client (internal/shared/awslambdainv), and the idle-prefilter's direct
 // pgxpool lookup, from config/the ambient AWS SDK credential chain.
-func buildDeps() (*usage.Service, lambdaLister, metricsQuerier, idleChecker) {
+func buildDeps() (*usage.Service, lambdaLister, metricsQuerier, idleChecker, catchup.History) {
 	pool := config.MustPgxPool()
 	candidate := rollout.FromEnv(rollout.ComponentWorker, true)
 	schemaReady := false
@@ -183,19 +184,19 @@ func buildDeps() (*usage.Service, lambdaLister, metricsQuerier, idleChecker) {
 	}
 	client := awslambdainv.NewClient(awsCfg)
 
-	return svc, client, client, newPgxIdleChecker(pool)
+	return svc, client, client, newPgxIdleChecker(pool), catchup.NewPgHistory(pool)
 }
 
 // handler is the Lambda entrypoint for an EventBridge-scheduled invocation.
 // The CloudWatchEvent carries no window (the scheduler fires on a cron), so
 // the handler derives the closed-hour lookback from the event time.
-func handler(svc *usage.Service, lister lambdaLister, querier metricsQuerier, idle idleChecker) func(context.Context, events.CloudWatchEvent) error {
+func handler(svc *usage.Service, lister lambdaLister, querier metricsQuerier, idle idleChecker, history catchup.History) func(context.Context, events.CloudWatchEvent) error {
 	return func(ctx context.Context, ev events.CloudWatchEvent) error {
 		at := ev.Time
 		if at.IsZero() {
 			at = time.Now().UTC()
 		}
-		res := syncSSR(ctx, svc, lister, querier, idle, at.UTC())
+		res := syncSSR(ctx, svc, lister, querier, idle, history, at.UTC())
 		logResult(ctx, "infra-ssr-compute-sync lambda run complete", res)
 		// Enumeration failure fails the run (surfaces for EventBridge
 		// retry/alerting); per-row errors are logged + counted but never abort
