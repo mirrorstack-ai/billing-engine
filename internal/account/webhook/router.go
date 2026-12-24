@@ -11,6 +11,7 @@ package webhook
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	stripego "github.com/stripe/stripe-go/v85"
@@ -28,11 +29,32 @@ const (
 	StatusOK           Status = "ok"
 	StatusDuplicate    Status = "duplicate"
 	StatusUnhandled    Status = "unhandled"
+	StatusInWork       Status = "in work"
+	StatusWrongMode    Status = "wrong mode"
 	StatusBadSignature Status = "bad signature"
 	StatusInvalidBody  Status = "invalid body"
 	StatusInternal     Status = "internal"
 	StatusDriftWarning Status = "drift_warning"
 )
+
+// EventState is what Store.MarkEventInWork found.
+type EventState int
+
+const (
+	// EventClaimed: this delivery holds the event now and runs it.
+	EventClaimed EventState = iota + 1
+	// EventDone: the work was finished before.
+	EventDone
+	// EventInWork: another delivery holds it.
+	EventInWork
+)
+
+// EventTakeoverAfter is how old an "in work" mark must be before another
+// delivery takes the event. The consumer function may run 60 seconds
+// (mirrorstack-infra stacks/billing.go), so nobody works on it by then. Lambda
+// retries a failed async call after about one and two more minutes, so the
+// second of those retries does the work at the latest.
+const EventTakeoverAfter = 90 * time.Second
 
 // Result is the outcome of processing a webhook. Status maps to the
 // JSON body Stripe receives; HTTPStatus is the wire code.
@@ -53,11 +75,14 @@ type StatusEnvelope struct {
 // Narrow on purpose — every method maps to a specific webhook side
 // effect — so tests can fake it in-process.
 type Store interface {
-	// MarkEventProcessed inserts the event_id into webhook_events_processed
-	// with an ON CONFLICT DO NOTHING. Returns (firstTime bool, error):
-	// firstTime == false means a duplicate was detected and the caller
-	// MUST NOT execute the side effect.
-	MarkEventProcessed(ctx context.Context, eventID, eventType string) (firstTime bool, err error)
+	// MarkEventInWork takes the event for one delivery before any side effect:
+	// EventClaimed for a new event, or for one whose "in work" mark is older
+	// than EventTakeoverAfter; EventDone when its work is finished; EventInWork
+	// while another delivery holds it.
+	MarkEventInWork(ctx context.Context, eventID, eventType string) (EventState, error)
+
+	// MarkEventDone records that the work of a taken event is finished.
+	MarkEventDone(ctx context.Context, eventID string) error
 
 	// UnmarkEventProcessed deletes the idempotency row for an event. The router
 	// calls it ONLY when dispatch returned a 5xx, so Stripe's redelivery of the
@@ -293,6 +318,7 @@ type Router struct {
 	manualPaid     CreditPaidReconciler     // nil = manual-purchase paid reconciliation disabled
 	creditFailures CreditFailureReconciler  // nil = auto-top-up failure reconciliation disabled
 	manualFailures CreditFailureReconciler  // nil = manual-purchase failure reconciliation disabled
+	livemode       *bool                    // nil = the event's Stripe mode is not compared
 	log            *slog.Logger
 }
 
@@ -317,6 +343,13 @@ func NewRouter(verifier billingstripe.Verifier, store Store, charges ChargeRetri
 		panic("webhook.NewRouter: log must not be nil")
 	}
 	return &Router{verifier: verifier, store: store, charges: charges, pmSetter: pmSetter, log: log}
+}
+
+// WithExpectedLivemode makes the router refuse every event of the other Stripe
+// mode: live is the mode of the API key this process holds.
+func (r *Router) WithExpectedLivemode(live bool) *Router {
+	r.livemode = &live
+	return r
 }
 
 // WithServingBlockNotifier attaches the optional serving-block notifier
@@ -457,38 +490,51 @@ func (r *Router) ProcessTrusted(ctx context.Context, event stripego.Event) Resul
 }
 
 // processVerifiedEvent is the shared post-verification tail of Process and
-// ProcessTrusted: idempotency check, dispatch to the per-event handler, and
-// 5xx compensation. Callers are responsible for establishing that event is
-// authentic before calling this.
+// ProcessTrusted: mode check, "in work" mark, dispatch to the per-event
+// handler, then "done" mark or 5xx compensation. Callers are responsible for
+// establishing that event is authentic before calling this.
 func (r *Router) processVerifiedEvent(ctx context.Context, event stripego.Event) Result {
-	// Idempotency: insert the event_id FIRST so concurrent duplicate deliveries
-	// of the same event serialize (only one wins the INSERT). A 5xx dispatch
-	// outcome is compensated below so the mark doesn't permanently dedupe an
-	// event whose side effect never completed.
-	firstTime, err := r.store.MarkEventProcessed(ctx, event.ID, string(event.Type))
+	// Before anything is stored. 200, because another delivery of the same
+	// event can never be right either. The message is what an alarm matches.
+	if r.livemode != nil && event.Livemode != *r.livemode {
+		r.log.ErrorContext(ctx, "webhook livemode mismatch", "event_id", event.ID, "type", event.Type,
+			"event_livemode", event.Livemode, "expected_livemode", *r.livemode)
+		return Result{HTTPStatus: 200, Status: StatusWrongMode}
+	}
+
+	// The mark comes FIRST so that of two deliveries of one event only one runs.
+	// It says "in work", not "done": the event is done only when its work is.
+	state, err := r.store.MarkEventInWork(ctx, event.ID, string(event.Type))
 	if err != nil {
 		r.log.ErrorContext(ctx, "idempotency record insert failed", "event_id", event.ID, "error", err)
 		return Result{HTTPStatus: 500, Status: StatusInternal}
 	}
-	if !firstTime {
+	switch state {
+	case EventDone:
 		r.log.InfoContext(ctx, "webhook duplicate", "event_id", event.ID, "type", event.Type)
 		return Result{HTTPStatus: 200, Status: StatusDuplicate}
+	case EventInWork:
+		// Never 200: the sender takes that as done, and only the delivery that
+		// holds the event knows whether it is. The mark stays as it is.
+		r.log.InfoContext(ctx, "webhook event in work", "event_id", event.ID, "type", event.Type)
+		return Result{HTTPStatus: 503, Status: StatusInWork}
 	}
 
 	res := r.dispatch(ctx, event)
 	if res.HTTPStatus >= 500 {
-		// The side effect did not complete. Drop the idempotency row so Stripe's
-		// redelivery of this same event re-enters dispatch instead of short-
-		// circuiting as a duplicate — otherwise the "500 → Stripe retries"
-		// recovery every handler relies on (the fraud flag, the invoice latches)
-		// is a permanent no-op. All handler writes are replay-idempotent, so
-		// at-least-once re-execution is safe. Best-effort: a failed compensation
-		// leaves the event deduped (logged loudly); the residual crash-between-
-		// dispatch-and-delete window is far narrower than the Stripe-error window
-		// this closes.
+		// The side effect did not complete. Drop the mark so the next delivery
+		// runs at once. All handler writes are replay-idempotent, so
+		// at-least-once re-execution is safe. A failed delete only delays that
+		// delivery until the mark is old enough to take.
 		if derr := r.store.UnmarkEventProcessed(ctx, event.ID); derr != nil {
-			r.log.ErrorContext(ctx, "idempotency compensation delete failed; redelivery will no-op", "event_id", event.ID, "error", derr)
+			r.log.ErrorContext(ctx, "idempotency compensation delete failed", "event_id", event.ID, "error", derr)
 		}
+		return res
+	}
+	// The work is done, so a failed write here does not fail the delivery: the
+	// mark stays "in work", and running the event again would be safe.
+	if err := r.store.MarkEventDone(ctx, event.ID); err != nil {
+		r.log.ErrorContext(ctx, "mark event done failed", "event_id", event.ID, "error", err)
 	}
 	return res
 }
