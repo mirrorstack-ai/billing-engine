@@ -2,6 +2,7 @@ package stripe
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -150,6 +151,15 @@ type realClient struct {
 	sc *stripeclient.API
 }
 
+// timeNow is the clock of the customer key.
+var timeNow = time.Now
+
+// customerConflictWaits are the pauses before the same customer create is sent
+// again after a 409, about 8 seconds in all.
+var customerConflictWaits = []time.Duration{
+	250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second,
+}
+
 // CreateCustomer creates a Stripe Customer carrying our canonical
 // metadata anchor (billing_account_id). The metadata is what makes
 // owner-migration (user → org) safe without re-keying Stripe — the
@@ -159,18 +169,37 @@ func (c *realClient) CreateCustomer(ctx context.Context, billingAccountID, email
 	params := &stripego.CustomerParams{}
 	params.Context = ctx
 	params.AddMetadata("billing_account_id", billingAccountID)
-	// The account id is the idempotency key, so two first-card requests of one
-	// account make one Customer: the second gets the first's answer, or a 409
-	// while the first is still running. Stripe keeps a key at least 24 hours,
-	// replays a 500 under it, and refuses it with other parameters.
-	params.SetIdempotencyKey("create-customer-" + billingAccountID)
+	// The idempotency key is what makes two first-card requests of one account
+	// one Customer. Stripe keeps a key at least 24 hours, repeats a 500 saved
+	// under it and refuses it with other parameters, so the key also names the
+	// email and the minute: such an answer holds for a minute at most. A second
+	// Customer made that way stays unused, because the account keeps the first
+	// one written.
+	sum := sha256.Sum256([]byte(email))
+	params.SetIdempotencyKey(fmt.Sprintf("create-customer-%s-%x-%d", billingAccountID, sum[:8], timeNow().Unix()/60))
 	// Stripe requires an email to confirm a setup-mode Checkout Session
 	// (and uses it for receipts/dunning). Only set when present so an
 	// empty value doesn't get sent.
 	if email != "" {
 		params.Email = stripego.String(email)
 	}
-	return c.sc.Customers.New(params)
+	cust, err := c.sc.Customers.New(params)
+	// 409: the create with this key is still running. Stripe says to wait and
+	// send the same again (docs.stripe.com/error-low-level); the answer is then
+	// that of the first, so this never makes a second Customer.
+	for _, wait := range customerConflictWaits {
+		var stripeErr *stripego.Error
+		if !errors.As(err, &stripeErr) || stripeErr.HTTPStatusCode != http.StatusConflict {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		cust, err = c.sc.Customers.New(params)
+	}
+	return cust, err
 }
 
 // UpdateCustomerEmail backfills the email on an existing Customer (one
