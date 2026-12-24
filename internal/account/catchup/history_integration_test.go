@@ -51,5 +51,5 @@ func TestPgHistory(t *testing.T) {
 
 	since, err = history.WaitingSince(ctx, metrics, at(10, 7))
 	require.NoError(t, err)
-	require.Equal(t, at(10, 9), since, "nothing of the hour: the last time anything was stored")
+	require.True(t, since.IsZero(), "nothing of the hour is stored")
 }

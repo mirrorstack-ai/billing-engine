@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mirrorstack-ai/billing-engine/internal/account/catchup"
 	"github.com/mirrorstack-ai/billing-engine/internal/shared/awslambdainv"
 )
 
@@ -34,21 +35,14 @@ func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time
 }
 
 func (h storeHistory) WaitingSince(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
-	var first, last time.Time
+	var first time.Time
 	for id, ev := range h.store.events {
-		if !slices.Contains(metrics, ev.Metric) {
+		if !slices.Contains(metrics, ev.Metric) || !ev.RecordedAt.Equal(hour) {
 			continue
 		}
-		in := h.store.ingested[id]
-		if in.After(last) {
-			last = in
-		}
-		if ev.RecordedAt.Equal(hour) && (first.IsZero() || in.Before(first)) {
+		if in := h.store.ingested[id]; first.IsZero() || in.Before(first) {
 			first = in
 		}
-	}
-	if first.IsZero() {
-		return last, h.err
 	}
 	return first, h.err
 }
@@ -188,6 +182,63 @@ func TestCatchUp_GoesOnAfterADayAtOneHour(t *testing.T) {
 		assert.True(t, stored(store, fnA, n), "hour %d", n)
 	}
 	assert.False(t, stored(store, fnA, 4))
+}
+
+func TestCatchUp_ALongGapNeverPassesAnHourTheSourceDoesNotAnswer(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	before := len(store.events)
+	q.failures = map[time.Time]int{}
+	for n := -1; n <= 5; n++ {
+		q.failures[hour(n)] = catchup.Tries
+	}
+
+	require.True(t, runAt(store, q, 26).Failed)
+	assert.Len(t, store.events, before, "nothing later is stored, so no hour is left behind")
+
+	q.failures = nil
+	require.False(t, runAt(store, q, 27).Failed)
+	for n := -3; n <= 26; n++ {
+		assert.True(t, stored(store, fnA, n), "hour %d", n)
+	}
+}
+
+func TestCatchUp_ALongGapKeepsTheWaitForAFailedPart(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	// fnA fails in the newest hour stored before the gap, and in a missed one.
+	q.partial = map[time.Time]string{hour(-1): fnA.FunctionName, hour(4): fnA.FunctionName}
+
+	require.True(t, runAt(store, q, 26).Failed)
+	assert.True(t, stored(store, fnB, 4))
+	assert.False(t, stored(store, fnB, 5), "the run waits at the missed hour")
+
+	q.partial = nil
+	require.False(t, runAt(store, q, 27).Failed)
+	assert.True(t, stored(store, fnA, 4))
+}
+
+func TestCatchUp_AServedWaitDoesNotPassASourceThatStoppedAnswering(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.partial = map[time.Time]string{hour(4): fnA.FunctionName}
+	require.True(t, runAt(store, q, 10).Failed)
+	q.failures = map[time.Time]int{}
+	for n := 4; n <= 8; n++ {
+		q.failures[hour(n)] = catchup.Tries
+	}
+
+	require.True(t, runAt(store, q, 34).Failed) // a day after hour 4 was first tried
+	assert.False(t, stored(store, fnB, 9), "nothing of the hour: the run stays")
+
+	q.failures, q.partial = nil, nil
+	require.False(t, runAt(store, q, 35).Failed)
+	for n := 4; n <= 33; n++ {
+		assert.True(t, stored(store, fnA, n), "hour %d", n)
+	}
 }
 
 func TestCatchUp_APassingFailureIsTriedAgainInTheSameRun(t *testing.T) {

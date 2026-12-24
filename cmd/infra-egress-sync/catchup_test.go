@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mirrorstack-ai/billing-engine/internal/account/catchup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 	"github.com/mirrorstack-ai/billing-engine/internal/shared/cloudflare"
 )
@@ -34,21 +35,14 @@ func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time
 }
 
 func (h storeHistory) WaitingSince(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
-	var first, last time.Time
+	var first time.Time
 	for id, ev := range h.store.events {
-		if !slices.Contains(metrics, ev.Metric) {
+		if !slices.Contains(metrics, ev.Metric) || !ev.RecordedAt.Equal(hour) {
 			continue
 		}
-		in := h.store.ingested[id]
-		if in.After(last) {
-			last = in
-		}
-		if ev.RecordedAt.Equal(hour) && (first.IsZero() || in.Before(first)) {
+		if in := h.store.ingested[id]; first.IsZero() || in.Before(first) {
 			first = in
 		}
-	}
-	if first.IsZero() {
-		return last, h.err
 	}
 	return first, h.err
 }
@@ -172,6 +166,67 @@ func TestCatchUp_APartThatFailsInEveryHourCostsOneDayNotOneDayPerHour(t *testing
 
 	for n := 0; n <= 33; n++ {
 		assert.True(t, stored(store, appB, n), "hour %d", n)
+	}
+}
+
+func TestCatchUp_ALongGapNeverPassesAnHourTheSourceDoesNotAnswer(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 25)
+	require.False(t, runAt(store, cf, 0).Failed)
+	cf.failEgress = map[time.Time]int{}
+	for n := -1; n <= 5; n++ {
+		cf.failEgress[hour(n)] = catchup.Tries
+	}
+
+	require.True(t, runAt(store, cf, 26).Failed)
+	assert.Len(t, store.events, 6, "nothing later is stored, so no hour is left behind")
+
+	cf.failEgress = nil
+	require.False(t, runAt(store, cf, 27).Failed)
+	for n := -3; n <= 25; n++ {
+		assert.True(t, stored(store, appA, n), "hour %d", n)
+	}
+}
+
+func TestCatchUp_ALongGapKeepsTheWaitForAFailedPart(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 26)
+	// appA fails in the newest hour stored before the gap, and in a missed one.
+	store.refuse = func(ev usage.UsageEvent) error {
+		if ev.AppID == appA && (ev.RecordedAt.Equal(hour(-1)) || ev.RecordedAt.Equal(hour(4))) {
+			return errors.New("insert refused")
+		}
+		return nil
+	}
+	require.False(t, runAt(store, cf, 0).Failed)
+
+	require.True(t, runAt(store, cf, 26).Failed)
+	assert.True(t, stored(store, appB, 4))
+	assert.False(t, stored(store, appB, 5), "the run waits at the missed hour")
+
+	store.refuse = nil
+	require.False(t, runAt(store, cf, 27).Failed)
+	assert.True(t, stored(store, appA, 4))
+}
+
+func TestCatchUp_AServedWaitDoesNotPassASourceThatStoppedAnswering(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 33)
+	require.False(t, runAt(store, cf, 0).Failed)
+	failHour(store, appA, 4)
+	require.True(t, runAt(store, cf, 10).Failed)
+	cf.failEgress = map[time.Time]int{}
+	for n := 4; n <= 8; n++ {
+		cf.failEgress[hour(n)] = catchup.Tries
+	}
+
+	require.True(t, runAt(store, cf, 34).Failed) // a day after hour 4 was first tried
+	assert.False(t, stored(store, appB, 9), "nothing of the hour: the run stays")
+
+	cf.failEgress, store.insertErr = nil, nil
+	require.False(t, runAt(store, cf, 35).Failed)
+	for n := 4; n <= 33; n++ {
+		assert.True(t, stored(store, appA, n), "hour %d", n)
 	}
 }
 

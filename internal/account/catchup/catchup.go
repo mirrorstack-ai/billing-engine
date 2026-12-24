@@ -21,6 +21,9 @@ const (
 	MaxWait = 24 * time.Hour
 	// Tries is how often a run tries an hour before it gives up on it.
 	Tries = 3
+	// NormalReach is more than the age an hour can have when a run without a
+	// gap stores it: the lookback plus the delay of the run itself.
+	NormalReach = 5 * time.Hour
 )
 
 // Start returns the first hour to read. end is the end of the newest closed
@@ -43,6 +46,12 @@ func MayPass(now, waitingSince time.Time) bool {
 	return !waitingSince.IsZero() && now.Sub(waitingSince) >= MaxWait
 }
 
+// StoredOnTime reports whether an hour was first stored while it was still one
+// of a normal run's hours, so before the gap that a run now catches up.
+func StoredOnTime(hour, since time.Time) bool {
+	return !since.IsZero() && since.Sub(hour) < NormalReach
+}
+
 // Refused reports whether the database refuses a row for good: the organization
 // it belongs to is retired (assert_org_billing_active_many, migration 052,
 // SQLSTATE 55000). Trying again cannot help, so no run waits for such a row.
@@ -56,8 +65,8 @@ func Refused(err error) bool {
 type History interface {
 	// NewestHour returns the newest hour with an event, zero if there is none.
 	NewestHour(ctx context.Context, metrics []string) (time.Time, error)
-	// WaitingSince returns when the sync first stored something of hour. With
-	// nothing of that hour stored it returns when the sync last stored anything.
+	// WaitingSince returns when the sync first stored something of hour, zero
+	// if it has stored nothing of it.
 	WaitingSince(ctx context.Context, metrics []string, hour time.Time) (time.Time, error)
 }
 
@@ -71,10 +80,9 @@ func NewPgHistory(pool *pgxpool.Pool) PgHistory { return PgHistory{pool: pool} }
 const newestHourSQL = `SELECT MAX(COALESCE(repointed_from, recorded_at))
 FROM ms_billing.usage_events WHERE metric = ANY($1)`
 
-const waitingSinceSQL = `SELECT COALESCE(
-    MIN(ingested_at) FILTER (WHERE COALESCE(repointed_from, recorded_at) = $2),
-    MAX(ingested_at))
-FROM ms_billing.usage_events WHERE metric = ANY($1)`
+const waitingSinceSQL = `SELECT MIN(ingested_at)
+FROM ms_billing.usage_events
+WHERE metric = ANY($1) AND COALESCE(repointed_from, recorded_at) = $2`
 
 // NewestHour implements History.
 func (h PgHistory) NewestHour(ctx context.Context, metrics []string) (time.Time, error) {

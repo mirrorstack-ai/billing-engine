@@ -31,6 +31,14 @@ func TestStart(t *testing.T) {
 	}
 }
 
+func TestStoredOnTime(t *testing.T) {
+	hour := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	assert.False(t, catchup.StoredOnTime(hour, time.Time{}))
+	assert.True(t, catchup.StoredOnTime(hour, hour.Add(4*time.Hour)), "the last normal run that reads it")
+	assert.False(t, catchup.StoredOnTime(hour, hour.Add(5*time.Hour)))
+}
+
 func TestMayPass(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 

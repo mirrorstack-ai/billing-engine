@@ -176,6 +176,9 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 // next run begins with the same hour, until it has waited catchup.MaxWait:
 // then it logs the missing part and goes on, and does not wait again in this
 // run (a part that fails for good would otherwise cost a day for every hour).
+// An hour that was stored before the gap is passed at once and leaves the wait
+// for the hours after it. An hour of which nothing can be stored is never
+// passed: the source is not answering.
 // A run with an unfinished hour ends with an error.
 func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fns []awslambdainv.SSRFunction, history catchup.History, at time.Time, windows []hourWindow, res *ssrSyncResult) {
 	failures := func() int { return res.BatchErrors + res.NotReady + res.RowErrors - res.Refused }
@@ -183,6 +186,7 @@ func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fn
 	for _, w := range windows {
 		done := false
 		batchErrors := res.BatchErrors
+		storedBefore := res.Recorded + res.Deduped
 		for try := 0; try < catchup.Tries && !done; try++ {
 			before := failures()
 			sweep(ctx, svc, querier, fns, []hourWindow{w}, res)
@@ -198,14 +202,20 @@ func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fn
 		if res.Err == nil {
 			res.Err = fmt.Errorf("infra-ssr-compute-sync: hour %s is not complete", w.start.Format(time.RFC3339))
 		}
+		if res.Recorded+res.Deduped == storedBefore {
+			slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an hour of which nothing could be stored",
+				"window_start", w.start, "error", res.Err)
+			return
+		}
 		if !waited {
 			since, err := history.WaitingSince(ctx, ssrMetrics, w.start)
-			if err != nil || !catchup.MayPass(at, since) {
+			onTime := catchup.StoredOnTime(w.start, since)
+			if err != nil || (!onTime && !catchup.MayPass(at, since)) {
 				slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an unfinished hour",
 					"window_start", w.start, "error", errors.Join(res.Err, err))
 				return
 			}
-			waited = true
+			waited = !onTime
 		}
 		slog.ErrorContext(ctx, "ssr-compute-sync: usage MISSING: going on past an unfinished hour",
 			"window_start", w.start, "window_end", w.end)

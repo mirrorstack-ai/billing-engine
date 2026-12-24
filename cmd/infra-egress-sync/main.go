@@ -310,6 +310,9 @@ type syncResult struct {
 	Err             error // the first fatal error, for the Lambda return
 }
 
+// stored counts the events this run has found or put in the store.
+func (r *syncResult) stored() int { return r.Recorded + r.RequestRecorded + r.Deduped }
+
 // countRowError tallies one row that could not be recorded.
 func (r *syncResult) countRowError(err error) {
 	r.RowErrors++
@@ -380,12 +383,15 @@ func activeWindows(ctx context.Context, cf cloudflare.AnalyticsQuerier, windows 
 // fails, the run stops there, so that the next run begins with the same hour,
 // until it has waited catchup.MaxWait: then it logs the missing part and goes
 // on, and does not wait again in this run (a part that fails for good would
-// otherwise cost a day for every hour it is in). A run with an unfinished hour
-// ends with an error.
+// otherwise cost a day for every hour it is in). An hour that was stored before
+// the gap is passed at once and leaves the wait for the hours after it. An hour
+// of which nothing can be stored is never passed: the source is not answering.
+// A run with an unfinished hour ends with an error.
 func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History, at time.Time, windows []hourWindow, res *syncResult) {
 	waited := false
 	for _, w := range windows {
 		var err error
+		storedBefore := res.stored()
 		for try := 0; try < catchup.Tries; try++ {
 			failedRows := res.RowErrors - res.Refused
 			err = syncHour(ctx, svc, cf, w, true, res)
@@ -404,14 +410,20 @@ func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQue
 		if res.Err == nil {
 			res.Err = fmt.Errorf("egress hour %s is not complete: %w", w.start.Format(time.RFC3339), err)
 		}
+		if res.stored() == storedBefore {
+			slog.ErrorContext(ctx, "egress catch-up stops at an hour of which nothing could be stored",
+				"window_start", w.start, "error", err)
+			return
+		}
 		if !waited {
 			since, sinceErr := history.WaitingSince(ctx, egressMetrics, w.start)
-			if sinceErr != nil || !catchup.MayPass(at, since) {
+			onTime := catchup.StoredOnTime(w.start, since)
+			if sinceErr != nil || (!onTime && !catchup.MayPass(at, since)) {
 				slog.ErrorContext(ctx, "egress catch-up stops at an unfinished hour",
 					"window_start", w.start, "error", errors.Join(err, sinceErr))
 				return
 			}
-			waited = true
+			waited = !onTime
 		}
 		slog.ErrorContext(ctx, "egress usage MISSING: going on past an unfinished hour",
 			"window_start", w.start, "window_end", w.end, "error", err)
