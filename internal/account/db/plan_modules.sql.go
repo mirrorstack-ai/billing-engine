@@ -15,14 +15,14 @@ import (
 const coCreatedOverModuleTimersInApp = `-- name: CoCreatedOverModuleTimersInApp :many
 SELECT id
 FROM (
-    SELECT id, app_id, installed_at, grace_resolved,
+    SELECT id, installed_at, grace_resolved,
            row_number() OVER (ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = $1::uuid
+      AND app_id = $2::uuid
       AND removed_at IS NULL
 ) ranked
-WHERE app_id = $2::uuid
-  AND installed_at = $3::timestamptz
+WHERE installed_at = $3::timestamptz
   AND grace_resolved = false
   AND rn > $4::int
 ORDER BY installed_at, id
@@ -65,14 +65,14 @@ func (q *Queries) CoCreatedOverModuleTimersInApp(ctx context.Context, arg CoCrea
 const coCreatedOverModuleTimersInAppForAttempt = `-- name: CoCreatedOverModuleTimersInAppForAttempt :many
 SELECT id
 FROM (
-    SELECT id, app_id, installed_at, grace_resolved, charge_attempted_at,
+    SELECT id, installed_at, grace_resolved, charge_attempted_at,
            row_number() OVER (ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = $1::uuid
+      AND app_id = $2::uuid
       AND removed_at IS NULL
 ) ranked
-WHERE app_id = $2::uuid
-  AND installed_at = $3::timestamptz
+WHERE installed_at = $3::timestamptz
   AND grace_resolved = false
   AND charge_attempted_at IS NULL
   AND rn > $4::int
@@ -119,7 +119,7 @@ const liveModuleTimerCountsByApp = `-- name: LiveModuleTimerCountsByApp :many
 SELECT timer.app_id, app.plan, count(*)::bigint AS live_count
 FROM ms_billing.app_module_overage_timers timer
 JOIN ms_billing.apps app ON app.app_id = timer.app_id
-WHERE $1::uuid IS NOT NULL
+WHERE timer.account_id = $1::uuid
   AND timer.removed_at IS NULL
 GROUP BY timer.app_id, app.plan
 ORDER BY timer.app_id
@@ -165,7 +165,7 @@ const liveModuleTimerRankInApp = `-- name: LiveModuleTimerRankInApp :one
 SELECT count(*)::bigint AS rank
 FROM ms_billing.app_module_overage_timers
 WHERE account_id = $1::uuid
-  AND $2::uuid IS NOT NULL
+  AND app_id = $2::uuid
   AND removed_at IS NULL
   AND (installed_at < $3::timestamptz
        OR (installed_at = $3::timestamptz AND id < $4::uuid))
@@ -199,6 +199,7 @@ FROM ms_billing.app_module_overage_timers
 WHERE account_id = $1::uuid
   AND removed_at IS NULL
   AND installed_at < $2::timestamptz
+  AND grace_expires_at < $2::timestamptz
 GROUP BY app_id
 ORDER BY app_id
 `
@@ -249,7 +250,7 @@ SELECT ranked.app_id,
        min(ranked.grace_expires_at)::timestamptz AS charge_eta
 FROM (
     SELECT app_id, installed_at, grace_expires_at, grace_resolved,
-           row_number() OVER (ORDER BY installed_at, id) AS rn
+           row_number() OVER (PARTITION BY app_id ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = $1::uuid
       AND removed_at IS NULL

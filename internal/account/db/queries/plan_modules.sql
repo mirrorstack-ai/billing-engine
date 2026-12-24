@@ -13,7 +13,7 @@
 SELECT timer.app_id, app.plan, count(*)::bigint AS live_count
 FROM ms_billing.app_module_overage_timers timer
 JOIN ms_billing.apps app ON app.app_id = timer.app_id
-WHERE @account_id::uuid IS NOT NULL
+WHERE timer.account_id = @account_id::uuid
   AND timer.removed_at IS NULL
 GROUP BY timer.app_id, app.plan
 ORDER BY timer.app_id;
@@ -33,6 +33,7 @@ FROM ms_billing.app_module_overage_timers
 WHERE account_id = @account_id::uuid
   AND removed_at IS NULL
   AND installed_at < @period_end::timestamptz
+  AND grace_expires_at < @period_end::timestamptz
 GROUP BY app_id
 ORDER BY app_id;
 
@@ -43,7 +44,7 @@ ORDER BY app_id;
 SELECT count(*)::bigint AS rank
 FROM ms_billing.app_module_overage_timers
 WHERE account_id = @account_id::uuid
-  AND @app_id::uuid IS NOT NULL
+  AND app_id = @app_id::uuid
   AND removed_at IS NULL
   AND (installed_at < @installed_at::timestamptz
        OR (installed_at = @installed_at::timestamptz AND id < @timer_id::uuid));
@@ -53,14 +54,14 @@ WHERE account_id = @account_id::uuid
 -- name: CoCreatedOverModuleTimersInApp :many
 SELECT id
 FROM (
-    SELECT id, app_id, installed_at, grace_resolved,
+    SELECT id, installed_at, grace_resolved,
            row_number() OVER (ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = @account_id::uuid
+      AND app_id = @app_id::uuid
       AND removed_at IS NULL
 ) ranked
-WHERE app_id = @app_id::uuid
-  AND installed_at = @created_at::timestamptz
+WHERE installed_at = @created_at::timestamptz
   AND grace_resolved = false
   AND rn > @included_modules::int
 ORDER BY installed_at, id;
@@ -71,14 +72,14 @@ ORDER BY installed_at, id;
 -- name: CoCreatedOverModuleTimersInAppForAttempt :many
 SELECT id
 FROM (
-    SELECT id, app_id, installed_at, grace_resolved, charge_attempted_at,
+    SELECT id, installed_at, grace_resolved, charge_attempted_at,
            row_number() OVER (ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = @account_id::uuid
+      AND app_id = @app_id::uuid
       AND removed_at IS NULL
 ) ranked
-WHERE app_id = @app_id::uuid
-  AND installed_at = @created_at::timestamptz
+WHERE installed_at = @created_at::timestamptz
   AND grace_resolved = false
   AND charge_attempted_at IS NULL
   AND rn > @included_modules::int
@@ -94,7 +95,7 @@ SELECT ranked.app_id,
        min(ranked.grace_expires_at)::timestamptz AS charge_eta
 FROM (
     SELECT app_id, installed_at, grace_expires_at, grace_resolved,
-           row_number() OVER (ORDER BY installed_at, id) AS rn
+           row_number() OVER (PARTITION BY app_id ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = @account_id::uuid
       AND removed_at IS NULL
