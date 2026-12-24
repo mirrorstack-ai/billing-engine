@@ -434,12 +434,12 @@ type Store interface {
 	RepointOrgNullAccountEvents(ctx context.Context, orgID, accountID uuid.UUID, windowStart time.Time) (int64, error)
 
 	// PeopleWithUnownedUsage lists the activated personal accounts whose own
-	// apps hold usage without an account.
-	PeopleWithUnownedUsage(ctx context.Context) ([]uuid.UUID, error)
+	// apps hold usage without an account, from since on.
+	PeopleWithUnownedUsage(ctx context.Context, since time.Time) ([]uuid.UUID, error)
 
-	// RepointPersonNullAccountEvents folds that usage into accountID, under the
-	// same window rule as RepointOrgNullAccountEvents.
-	RepointPersonNullAccountEvents(ctx context.Context, accountID uuid.UUID, windowStart time.Time) (int64, error)
+	// RepointPersonNullAccountEvents folds that usage, from since on, into
+	// accountID, under the same window rule as RepointOrgNullAccountEvents.
+	RepointPersonNullAccountEvents(ctx context.Context, accountID uuid.UUID, since, windowStart time.Time) (int64, error)
 
 	// OrgLiveAppIDs lists the org's live roster rows — the attach sweep
 	// reconciles each one's timers after account_id backfills.
@@ -4342,19 +4342,20 @@ func (s *pgxStore) RepointOrgNullAccountEvents(ctx context.Context, orgID, accou
 	})
 }
 
-func (s *pgxStore) PeopleWithUnownedUsage(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := s.q.PeopleWithUnownedUsage(ctx)
+func (s *pgxStore) PeopleWithUnownedUsage(ctx context.Context, since time.Time) ([]uuid.UUID, error) {
+	rows, err := s.q.PeopleWithUnownedUsage(ctx, since)
 	if err != nil {
 		return nil, err
 	}
 	return parseUUIDs(rows)
 }
 
-func (s *pgxStore) RepointPersonNullAccountEvents(ctx context.Context, accountID uuid.UUID, windowStart time.Time) (int64, error) {
+func (s *pgxStore) RepointPersonNullAccountEvents(ctx context.Context, accountID uuid.UUID, since, windowStart time.Time) (int64, error) {
 	return s.repointIntoOpenWindow(ctx, accountID, windowStart, func(q *db.Queries, start time.Time) (int64, error) {
 		return q.RepointPersonNullAccountEvents(ctx, db.RepointPersonNullAccountEventsParams{
 			AccountID:   accountID.String(),
 			WindowStart: start,
+			Since:       since,
 		})
 	})
 }

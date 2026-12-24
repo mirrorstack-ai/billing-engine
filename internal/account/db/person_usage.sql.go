@@ -23,6 +23,7 @@ WHERE a.owner_kind = 'user'
         WHERE ap.account_id = a.id
           AND ap.owner_org_id IS NULL
           AND e.account_id IS NULL
+          AND COALESCE(e.occurred_at, e.recorded_at) >= $1::timestamptz
           AND NOT EXISTS (
                 SELECT 1
                 FROM ms_billing.app_transfer_events t
@@ -39,8 +40,13 @@ ORDER BY a.id
 // A person's own apps are the roster rows that carry their account and no
 // owning org (ms_billing.apps has no owner_user_id). A row recorded before the
 // app was transferred to this account is left where the transfer left it.
-func (q *Queries) PeopleWithUnownedUsage(ctx context.Context) ([]string, error) {
-	rows, err := q.db.Query(ctx, peopleWithUnownedUsage)
+//
+// Only recent usage is moved: @since is the oldest instant the query takes.
+// The repoint gets the start of the finished month before the account's open
+// one. The work list reads one @since for all accounts, so it may list an
+// account for a while whose rows are just older than that account's own limit.
+func (q *Queries) PeopleWithUnownedUsage(ctx context.Context, since time.Time) ([]string, error) {
+	rows, err := q.db.Query(ctx, peopleWithUnownedUsage, since)
 	if err != nil {
 		return nil, err
 	}
@@ -80,6 +86,7 @@ WHERE ap.app_id = e.app_id
   AND ap.account_id = $1::uuid
   AND ap.owner_org_id IS NULL
   AND e.account_id IS NULL
+  AND COALESCE(e.occurred_at, e.recorded_at) >= $3::timestamptz
   AND NOT EXISTS (
         SELECT 1
         FROM ms_billing.app_transfer_events t
@@ -92,13 +99,14 @@ WHERE ap.app_id = e.app_id
 type RepointPersonNullAccountEventsParams struct {
 	AccountID   string    `json:"account_id"`
 	WindowStart time.Time `json:"window_start"`
+	Since       time.Time `json:"since"`
 }
 
 // The SET is RepointOrgNullAccountEvents' (org.sql): billable time clamped to
 // the open window, so earlier usage bills once, on the next bill, and no
 // closed period changes.
 func (q *Queries) RepointPersonNullAccountEvents(ctx context.Context, arg RepointPersonNullAccountEventsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, repointPersonNullAccountEvents, arg.AccountID, arg.WindowStart)
+	result, err := q.db.Exec(ctx, repointPersonNullAccountEvents, arg.AccountID, arg.WindowStart, arg.Since)
 	if err != nil {
 		return 0, err
 	}

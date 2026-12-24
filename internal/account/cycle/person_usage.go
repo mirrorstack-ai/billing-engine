@@ -5,10 +5,15 @@ package cycle
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 	"github.com/mirrorstack-ai/billing-engine/internal/billingperiod"
 )
+
+// personSweepListReach covers the open month and the month before it for every
+// anchor day: two months are 62 days at most.
+const personSweepListReach = 62 * 24 * time.Hour
 
 // PersonUsageSweepSummary counts one pass of SweepUnownedPersonUsage.
 type PersonUsageSweepSummary struct {
@@ -22,8 +27,12 @@ type PersonUsageSweepSummary struct {
 // billing account. As on the organization path it lands in the account's
 // currently open window, so it is on the next bill once and no closed period
 // changes. A second pass finds nothing left to move.
+//
+// Only usage of the open month and of the finished month before it is taken:
+// nobody gets an old amount on a bill. Older rows stay without an account.
 func (s *Service) SweepUnownedPersonUsage(ctx context.Context) (*PersonUsageSweepSummary, error) {
-	accounts, err := s.store.PeopleWithUnownedUsage(ctx)
+	now := s.nowFn().UTC()
+	accounts, err := s.store.PeopleWithUnownedUsage(ctx, now.Add(-personSweepListReach))
 	if err != nil {
 		return nil, billing.Internal("list people with unowned usage failed", err)
 	}
@@ -38,8 +47,10 @@ func (s *Service) SweepUnownedPersonUsage(ctx context.Context) (*PersonUsageSwee
 		if !activated {
 			continue
 		}
-		windowStart, _ := billingperiod.AnchoredPeriodWindow(s.nowFn().UTC(), billingperiod.AnchorDay(activatedAt))
-		repointed, err := s.store.RepointPersonNullAccountEvents(ctx, accountID, windowStart)
+		anchor := billingperiod.AnchorDay(activatedAt)
+		windowStart, _ := billingperiod.AnchoredPeriodWindow(now, anchor)
+		since, _ := billingperiod.AnchoredPeriodWindow(windowStart.Add(-time.Nanosecond), anchor)
+		repointed, err := s.store.RepointPersonNullAccountEvents(ctx, accountID, since, windowStart)
 		if err != nil {
 			slog.ErrorContext(ctx, "personal usage attach sweep failed", "account_id", accountID, "error", err)
 			summary.Failed++

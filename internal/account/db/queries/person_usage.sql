@@ -4,6 +4,11 @@
 -- A person's own apps are the roster rows that carry their account and no
 -- owning org (ms_billing.apps has no owner_user_id). A row recorded before the
 -- app was transferred to this account is left where the transfer left it.
+--
+-- Only recent usage is moved: @since is the oldest instant the query takes.
+-- The repoint gets the start of the finished month before the account's open
+-- one. The work list reads one @since for all accounts, so it may list an
+-- account for a while whose rows are just older than that account's own limit.
 
 -- name: PeopleWithUnownedUsage :many
 SELECT a.id
@@ -17,6 +22,7 @@ WHERE a.owner_kind = 'user'
         WHERE ap.account_id = a.id
           AND ap.owner_org_id IS NULL
           AND e.account_id IS NULL
+          AND COALESCE(e.occurred_at, e.recorded_at) >= @since::timestamptz
           AND NOT EXISTS (
                 SELECT 1
                 FROM ms_billing.app_transfer_events t
@@ -50,6 +56,7 @@ WHERE ap.app_id = e.app_id
   AND ap.account_id = @account_id::uuid
   AND ap.owner_org_id IS NULL
   AND e.account_id IS NULL
+  AND COALESCE(e.occurred_at, e.recorded_at) >= @since::timestamptz
   AND NOT EXISTS (
         SELECT 1
         FROM ms_billing.app_transfer_events t

@@ -39,6 +39,8 @@ type fakeStore struct {
 	personEvents     map[uuid.UUID]int64
 	personWindows    map[uuid.UUID]time.Time
 	errPersonRepoint uuid.UUID
+	personListSince  time.Time
+	personSince      map[uuid.UUID]time.Time
 
 	// orgDistributors maps customer org -> distributor org (migration 053);
 	// orgDistributorSources carries the link provenance, defaulting to 'manual'.
@@ -1048,17 +1050,20 @@ func (f *fakeStore) OrgsWithUnsweptUsage(_ context.Context) ([]uuid.UUID, error)
 	return f.orgUnswept, nil
 }
 
-func (f *fakeStore) PeopleWithUnownedUsage(_ context.Context) ([]uuid.UUID, error) {
+func (f *fakeStore) PeopleWithUnownedUsage(_ context.Context, since time.Time) ([]uuid.UUID, error) {
+	f.personListSince = since
 	return f.peopleUnowned, nil
 }
 
-func (f *fakeStore) RepointPersonNullAccountEvents(_ context.Context, accountID uuid.UUID, windowStart time.Time) (int64, error) {
+func (f *fakeStore) RepointPersonNullAccountEvents(_ context.Context, accountID uuid.UUID, since, windowStart time.Time) (int64, error) {
 	if accountID == f.errPersonRepoint {
 		return 0, errors.New("repoint failed")
 	}
 	if f.personWindows == nil {
 		f.personWindows = map[uuid.UUID]time.Time{}
+		f.personSince = map[uuid.UUID]time.Time{}
 	}
+	f.personSince[accountID] = since
 	f.personWindows[accountID] = windowStart
 	return f.personEvents[accountID], nil
 }

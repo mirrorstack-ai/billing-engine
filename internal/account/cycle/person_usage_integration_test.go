@@ -16,26 +16,28 @@ import (
 )
 
 // Usage stored before a person's first card is on their first bill, once. An
-// organization's app, and usage recorded before an app moved to the person,
-// stay where they are.
+// organization's app, usage recorded before an app moved to the person, and
+// usage older than the month before the open one stay where they are.
 func TestSweepUnownedPersonUsage_BillsEarlierUsageOnTheFirstBill(t *testing.T) {
 	pool := testutil.NewTestDB(t)
 	store := cycle.NewStore(pool)
 	ctx := context.Background()
 
-	accountID, newcomer := seedAccount(t, pool), seedAccount(t, pool)
-	_, err := pool.Exec(ctx, `UPDATE ms_billing.accounts SET activated_at = $2 WHERE id = $1`,
-		accountID.String(), mustTime(t, "2026-07-06T12:00:00Z"))
+	accountID, newcomer, longAway := seedAccount(t, pool), seedAccount(t, pool), seedAccount(t, pool)
+	_, err := pool.Exec(ctx, `UPDATE ms_billing.accounts SET activated_at = $3 WHERE id IN ($1, $2)`,
+		accountID.String(), longAway.String(), mustTime(t, "2026-07-06T12:00:00Z"))
 	require.NoError(t, err)
 
 	moduleID, orgID := uuid.New(), uuid.New()
 	ownApp, movedApp, orgApp, newcomersApp := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	longAwaysApp := uuid.New()
 	seedMetricDef(t, pool, moduleID, "orders.placed", usage.KindCount, 1_000)
 	for app, roster := range map[uuid.UUID][2]any{
 		ownApp:       {accountID.String(), nil},
 		movedApp:     {accountID.String(), nil},
 		orgApp:       {nil, orgID.String()},
 		newcomersApp: {newcomer.String(), nil}, // no card yet
+		longAwaysApp: {longAway.String(), nil}, // only old usage
 	} {
 		_, err = pool.Exec(ctx, `
 			INSERT INTO ms_billing.apps (app_id, account_id, owner_org_id, module_count, created_module_count, created_at)
@@ -58,7 +60,11 @@ func TestSweepUnownedPersonUsage_BillsEarlierUsageOnTheFirstBill(t *testing.T) {
 	}{
 		{"before-the-card", ownApp, 3, "2026-06-10T08:00:00Z"},
 		{"after-the-card", ownApp, 4, "2026-07-10T08:00:00Z"},
-		{"before-the-move", movedApp, 100, "2026-06-01T08:00:00Z"},
+		// The limit is the start of the month before the open one: 6 June.
+		{"at-the-limit", ownApp, 7, "2026-06-06T00:00:00Z"},
+		{"past-the-limit", ownApp, 1000, "2026-06-05T23:00:00Z"},
+		{"long-ago", longAwaysApp, 2000, "2026-01-10T08:00:00Z"},
+		{"before-the-move", movedApp, 100, "2026-06-15T08:00:00Z"},
 		{"after-the-move", movedApp, 5, "2026-06-25T08:00:00Z"},
 		{"organization", orgApp, 200, "2026-07-10T08:00:00Z"},
 		{"no-card-yet", newcomersApp, 300, "2026-07-10T08:00:00Z"},
@@ -75,11 +81,12 @@ func TestSweepUnownedPersonUsage_BillsEarlierUsageOnTheFirstBill(t *testing.T) {
 	svc := cycle.NewService(store, nil).WithNow(func() time.Time { return now })
 	summary, err := svc.SweepUnownedPersonUsage(ctx)
 	require.NoError(t, err)
-	require.Equal(t, &cycle.PersonUsageSweepSummary{People: 1, RepointedEvents: 3}, summary)
+	require.Equal(t, &cycle.PersonUsageSweepSummary{People: 1, RepointedEvents: 4}, summary,
+		"the account with only old usage is not listed")
 
 	summary, err = svc.SweepUnownedPersonUsage(ctx)
 	require.NoError(t, err)
-	require.Equal(t, &cycle.PersonUsageSweepSummary{}, summary, "nothing is moved twice")
+	require.Zero(t, summary.RepointedEvents, "nothing is moved twice")
 
 	billed := func(start, end string) float64 {
 		_, err := svc.RollupPeriod(ctx, accountID, mustTime(t, start), mustTime(t, end))
@@ -94,11 +101,12 @@ func TestSweepUnownedPersonUsage_BillsEarlierUsageOnTheFirstBill(t *testing.T) {
 		return quantity
 	}
 	require.Zero(t, billed("2026-06-06T00:00:00Z", "2026-07-06T00:00:00Z"), "no earlier period changes")
-	require.InDelta(t, 12, billed("2026-07-06T00:00:00Z", "2026-08-06T00:00:00Z"), 0, "the first bill")
+	require.InDelta(t, 19, billed("2026-07-06T00:00:00Z", "2026-08-06T00:00:00Z"), 0, "the first bill")
 
 	var unowned int
 	require.NoError(t, pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM ms_billing.usage_events
-		WHERE account_id IS NULL AND event_id IN ('before-the-move', 'organization', 'no-card-yet')`).Scan(&unowned))
-	require.Equal(t, 3, unowned)
+		WHERE account_id IS NULL AND event_id IN
+		    ('past-the-limit', 'long-ago', 'before-the-move', 'organization', 'no-card-yet')`).Scan(&unowned))
+	require.Equal(t, 5, unowned)
 }
