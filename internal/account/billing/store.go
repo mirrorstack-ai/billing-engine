@@ -33,7 +33,7 @@ type Store interface {
 	// SetStripeCustomer associates a Stripe Customer ID with an
 	// existing account. Idempotent: called only when the account
 	// row has stripe_customer_id IS NULL.
-	SetStripeCustomer(ctx context.Context, accountID uuid.UUID, stripeCustomerID string) error
+	SetStripeCustomer(ctx context.Context, accountID uuid.UUID, stripeCustomerID string) (string, error)
 
 	// AccountByUser returns the account ID for the user, or (Nil, false)
 	// if no row exists. Read-only; used by Ensure / GetPaymentMethods
@@ -338,22 +338,21 @@ func (s *pgxStore) EnsureAccount(ctx context.Context, userID uuid.UUID) (uuid.UU
 // reconciliation runbook should be checked.
 var ErrAccountNotFound = errors.New("billing account row not found for update")
 
-func (s *pgxStore) SetStripeCustomer(ctx context.Context, accountID uuid.UUID, stripeCustomerID string) error {
-	rows, err := s.q.SetStripeCustomer(ctx, db.SetStripeCustomerParams{
+func (s *pgxStore) SetStripeCustomer(ctx context.Context, accountID uuid.UUID, stripeCustomerID string) (string, error) {
+	kept, err := s.q.SetStripeCustomer(ctx, db.SetStripeCustomerParams{
 		ID:               accountID.String(),
-		StripeCustomerID: pgtype.Text{String: stripeCustomerID, Valid: true},
+		StripeCustomerID: stripeCustomerID,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// No row: the account_id we just ensured doesn't match any account.
+		// Almost certainly a code bug; surface it instead of silently
+		// proceeding to a Checkout Session for a Customer nothing points at.
+		return "", ErrAccountNotFound
+	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	if rows == 0 {
-		// Zero rows: the account_id we just ensured doesn't match any
-		// row. Almost certainly a code bug; surface it instead of
-		// silently proceeding to a CreateSetupIntent that points at a
-		// Stripe Customer with no DB anchor.
-		return ErrAccountNotFound
-	}
-	return nil
+	return kept, nil
 }
 
 func (s *pgxStore) AccountByUser(ctx context.Context, userID uuid.UUID) (uuid.UUID, bool, error) {
