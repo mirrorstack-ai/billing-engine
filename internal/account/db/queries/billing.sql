@@ -22,10 +22,14 @@ INSERT INTO ms_billing.accounts (owner_kind, owner_user_id)
 VALUES ('user', $1)
 RETURNING id, COALESCE(stripe_customer_id, '')::text AS stripe_customer_id;
 
--- SetStripeCustomer associates a Stripe Customer ID with an account.
--- :execrows so the caller can map 0 rows to ErrAccountNotFound.
--- name: SetStripeCustomer :execrows
-UPDATE ms_billing.accounts SET stripe_customer_id = $2 WHERE id = $1;
+-- SetStripeCustomer puts a Stripe Customer ID on an account that has none and
+-- returns the id the account has after that: the first write stays. No row →
+-- ErrAccountNotFound.
+-- name: SetStripeCustomer :one
+UPDATE ms_billing.accounts
+SET stripe_customer_id = COALESCE(NULLIF(stripe_customer_id, ''), sqlc.arg(stripe_customer_id)::text)
+WHERE id = sqlc.arg(id)
+RETURNING stripe_customer_id::text;
 
 -- AccountIDByUser returns just the account id for a user (read-only path
 -- where a missing row is a normal "missing billing_account" outcome).
