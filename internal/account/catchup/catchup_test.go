@@ -35,14 +35,6 @@ func TestStoredOnTime(t *testing.T) {
 	hour := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 	assert.False(t, catchup.StoredOnTime(hour, time.Time{}))
-	assert.True(t, catchup.StoredOnTime(hour, hour.Add(4*time.Hour)), "the last normal run that reads it")
-	assert.False(t, catchup.StoredOnTime(hour, hour.Add(5*time.Hour)))
-}
-
-func TestMayPass(t *testing.T) {
-	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-
-	assert.False(t, catchup.MayPass(now, time.Time{}))
-	assert.False(t, catchup.MayPass(now, now.Add(-23*time.Hour)))
-	assert.True(t, catchup.MayPass(now, now.Add(-24*time.Hour)))
+	assert.True(t, catchup.StoredOnTime(hour, hour.Add(2*time.Hour+10*time.Minute)), "a normal run, after its delay")
+	assert.False(t, catchup.StoredOnTime(hour, hour.Add(3*time.Hour)))
 }

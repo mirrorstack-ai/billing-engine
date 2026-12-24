@@ -152,7 +152,7 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 		res.Windows = len(windows)
 		// No idle pre-filter here: it reads the hour before, which this run
 		// has just written, and would skip the next hour for good.
-		catchUp(ctx, svc, querier, fns, history, at, windows, &res)
+		catchUp(ctx, svc, querier, fns, history, at, newest, windows, &res)
 		return res
 	}
 	res.Windows = len(windows)
@@ -170,27 +170,42 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 	return res
 }
 
-// catchUp records the hours of a gap, oldest first. An hour with a failed part
-// (a batch, a function not Complete, a row) is tried again; its other parts are
-// stored either way. If the part still fails, the run stops there, so that the
-// next run begins with the same hour, until it has waited catchup.MaxWait:
-// then it logs the missing part and goes on, and does not wait again in this
-// run (a part that fails for good would otherwise cost a day for every hour).
-// An hour that was stored before the gap is passed at once and leaves the wait
-// for the hours after it. An hour of which nothing can be stored is never
-// passed: the source is not answering.
+// ssrSync names this sync's waits (catchup.History).
+const ssrSync = "ssr-compute"
+
+// catchUp records the hours of a gap, oldest first. An hour with a failure is
+// tried again; its other parts are stored either way. If it still fails:
+//
+//   - a GetMetricData call failed: the run stops there, however long that
+//     lasts, so that the next run begins with the same hour;
+//   - CloudWatch answered and a function was not Complete or a row could not be
+//     stored: the run stops there too, until catchup.MaxWait after the first
+//     such stop. Then it logs the missing part, goes on, and does not wait
+//     again in this run. The newest hour of before the gap is passed at once
+//     (catchup.PassFailedPart).
+//
 // A run with an unfinished hour ends with an error.
-func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fns []awslambdainv.SSRFunction, history catchup.History, at time.Time, windows []hourWindow, res *ssrSyncResult) {
+func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fns []awslambdainv.SSRFunction, history catchup.History, at, newest time.Time, windows []hourWindow, res *ssrSyncResult) {
+	// Only the newest stored hour can hold rows from before this run. Ask before
+	// the run stores rows of its own.
+	first, err := history.FirstStored(ctx, ssrMetrics, newest)
+	if err != nil {
+		slog.ErrorContext(ctx, "ssr-compute-sync: newest stored hour lookup failed", "error", err)
+		res.Failed = true
+		res.Err = err
+		return
+	}
+	onTime := catchup.StoredOnTime(newest, first)
 	failures := func() int { return res.BatchErrors + res.NotReady + res.RowErrors - res.Refused }
 	waited := false
 	for _, w := range windows {
-		done := false
+		done, answered := false, true
 		batchErrors := res.BatchErrors
-		storedBefore := res.Recorded + res.Deduped
 		for try := 0; try < catchup.Tries && !done; try++ {
-			before := failures()
+			before, calls := failures(), res.BatchErrors
 			sweep(ctx, svc, querier, fns, []hourWindow{w}, res)
 			done = failures() == before
+			answered = res.BatchErrors == calls
 		}
 		if done {
 			// A batch that succeeded on a later try must not fail the run.
@@ -202,20 +217,19 @@ func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fn
 		if res.Err == nil {
 			res.Err = fmt.Errorf("infra-ssr-compute-sync: hour %s is not complete", w.start.Format(time.RFC3339))
 		}
-		if res.Recorded+res.Deduped == storedBefore {
-			slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an hour of which nothing could be stored",
+		if !answered {
+			slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an hour the source did not answer",
 				"window_start", w.start, "error", res.Err)
 			return
 		}
 		if !waited {
-			since, err := history.WaitingSince(ctx, ssrMetrics, w.start)
-			onTime := catchup.StoredOnTime(w.start, since)
-			if err != nil || (!onTime && !catchup.MayPass(at, since)) {
+			pass, over, err := catchup.PassFailedPart(ctx, history, ssrSync, w.start, at, onTime && w.start.Equal(newest))
+			if !pass {
 				slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an unfinished hour",
 					"window_start", w.start, "error", errors.Join(res.Err, err))
 				return
 			}
-			waited = !onTime
+			waited = over
 		}
 		slog.ErrorContext(ctx, "ssr-compute-sync: usage MISSING: going on past an unfinished hour",
 			"window_start", w.start, "window_end", w.end)
@@ -264,6 +278,14 @@ func recordSSRWindow(ctx context.Context, svc *usage.Service, row ssrWindowUsage
 			Value:      value,
 			RecordedAt: row.WindowStart,
 		})
+		if catchup.AlreadyStored(err) {
+			// Stored before with another value: no try and no wait can change it.
+			res.Deduped++
+			slog.WarnContext(ctx, "ssr-compute-sync: already stored with another value, the first one stays",
+				"function_name", row.Function.FunctionName, "metric", metric,
+				"window_start", row.WindowStart, "value_now", value)
+			return
+		}
 		if err != nil {
 			res.RowErrors++
 			if catchup.Refused(err) {

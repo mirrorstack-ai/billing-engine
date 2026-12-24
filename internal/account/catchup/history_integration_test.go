@@ -45,11 +45,23 @@ func TestPgHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, at(10, 6), newest)
 
-	since, err := history.WaitingSince(ctx, metrics, at(10, 6))
+	since, err := history.FirstStored(ctx, metrics, at(10, 6))
 	require.NoError(t, err)
 	require.Equal(t, at(10, 8), since, "the first time something of the hour was stored")
 
-	since, err = history.WaitingSince(ctx, metrics, at(10, 7))
+	since, err = history.FirstStored(ctx, metrics, at(10, 7))
 	require.NoError(t, err)
 	require.True(t, since.IsZero(), "nothing of the hour is stored")
+
+	since, err = history.WaitStart(ctx, "egress", at(10, 7))
+	require.NoError(t, err)
+	require.True(t, since.IsZero(), "no run has stopped at the hour")
+	require.NoError(t, history.StartWait(ctx, "egress", at(10, 7), at(10, 9)))
+	require.NoError(t, history.StartWait(ctx, "egress", at(10, 7), at(10, 11)))
+	since, err = history.WaitStart(ctx, "egress", at(10, 7))
+	require.NoError(t, err)
+	require.Equal(t, at(10, 9), since, "the first stop stays")
+	since, err = history.WaitStart(ctx, "ssr-compute", at(10, 7))
+	require.NoError(t, err)
+	require.True(t, since.IsZero(), "each sync has its own waits")
 }

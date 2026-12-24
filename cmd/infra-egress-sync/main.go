@@ -310,9 +310,6 @@ type syncResult struct {
 	Err             error // the first fatal error, for the Lambda return
 }
 
-// stored counts the events this run has found or put in the store.
-func (r *syncResult) stored() int { return r.Recorded + r.RequestRecorded + r.Deduped }
-
 // countRowError tallies one row that could not be recorded.
 func (r *syncResult) countRowError(err error) {
 	r.RowErrors++
@@ -348,7 +345,7 @@ func syncEgress(ctx context.Context, svc *usage.Service, cf cloudflare.Analytics
 	windows := closedHourWindows(at, int(end.Sub(from)/time.Hour))
 	if gap {
 		slog.WarnContext(ctx, "egress sync catching up after a gap", "from", from, "to", end)
-		catchUp(ctx, svc, cf, history, at, activeWindows(ctx, cf, windows), &res)
+		catchUp(ctx, svc, cf, history, at, newest, activeWindows(ctx, cf, windows), &res)
 		return res
 	}
 
@@ -378,55 +375,69 @@ func activeWindows(ctx context.Context, cf cloudflare.AnalyticsQuerier, windows 
 	return active
 }
 
-// catchUp records the hours of a gap, oldest first. An hour with a failed part
-// is tried again; its other parts are stored either way. If the part still
-// fails, the run stops there, so that the next run begins with the same hour,
-// until it has waited catchup.MaxWait: then it logs the missing part and goes
-// on, and does not wait again in this run (a part that fails for good would
-// otherwise cost a day for every hour it is in). An hour that was stored before
-// the gap is passed at once and leaves the wait for the hours after it. An hour
-// of which nothing can be stored is never passed: the source is not answering.
+// egressSync names this sync's waits (catchup.History).
+const egressSync = "egress"
+
+// catchUp records the hours of a gap, oldest first. An hour with a failure is
+// tried again; its other parts are stored either way. If it still fails:
+//
+//   - a query to the source failed: the run stops there, however long that
+//     lasts, so that the next run begins with the same hour;
+//   - the source answered and a row could not be stored: the run stops there
+//     too, until catchup.MaxWait after the first such stop. Then it logs the
+//     missing part, goes on, and does not wait again in this run. The newest
+//     hour of before the gap is passed at once (catchup.PassFailedPart).
+//
 // A run with an unfinished hour ends with an error.
-func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History, at time.Time, windows []hourWindow, res *syncResult) {
+func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History, at, newest time.Time, windows []hourWindow, res *syncResult) {
+	// Only the newest stored hour can hold rows from before this run. Ask before
+	// the run stores rows of its own.
+	first, err := history.FirstStored(ctx, egressMetrics, newest)
+	if err != nil {
+		slog.ErrorContext(ctx, "newest stored egress hour lookup failed", "error", err)
+		res.Failed = true
+		res.Err = err
+		return
+	}
+	onTime := catchup.StoredOnTime(newest, first)
 	waited := false
 	for _, w := range windows {
-		var err error
-		storedBefore := res.stored()
+		var queryErr, hourErr error
 		for try := 0; try < catchup.Tries; try++ {
 			failedRows := res.RowErrors - res.Refused
-			err = syncHour(ctx, svc, cf, w, true, res)
-			if err == nil && res.RowErrors-res.Refused > failedRows {
-				err = errors.New("egress rows could not be recorded")
+			queryErr = syncHour(ctx, svc, cf, w, true, res)
+			hourErr = queryErr
+			if hourErr == nil && res.RowErrors-res.Refused > failedRows {
+				hourErr = errors.New("egress rows could not be recorded")
 			}
-			if err == nil {
+			if hourErr == nil {
 				break
 			}
 		}
-		if err == nil {
+		if hourErr == nil {
 			continue
 		}
 
 		res.Failed = true
 		if res.Err == nil {
-			res.Err = fmt.Errorf("egress hour %s is not complete: %w", w.start.Format(time.RFC3339), err)
+			res.Err = fmt.Errorf("egress hour %s is not complete: %w", w.start.Format(time.RFC3339), hourErr)
 		}
-		if res.stored() == storedBefore {
-			slog.ErrorContext(ctx, "egress catch-up stops at an hour of which nothing could be stored",
-				"window_start", w.start, "error", err)
+		if queryErr != nil {
+			slog.ErrorContext(ctx, "egress catch-up stops at an hour the source did not answer",
+				"window_start", w.start, "error", queryErr)
 			return
 		}
 		if !waited {
-			since, sinceErr := history.WaitingSince(ctx, egressMetrics, w.start)
-			onTime := catchup.StoredOnTime(w.start, since)
-			if sinceErr != nil || (!onTime && !catchup.MayPass(at, since)) {
+			pass, over, err := catchup.PassFailedPart(ctx, history, egressSync, w.start, at, onTime && w.start.Equal(newest))
+			if !pass {
 				slog.ErrorContext(ctx, "egress catch-up stops at an unfinished hour",
-					"window_start", w.start, "error", errors.Join(err, sinceErr))
+					"window_start", w.start, "error", errors.Join(hourErr, err))
 				return
 			}
-			waited = !onTime
+			waited = over
 		}
 		slog.ErrorContext(ctx, "egress usage MISSING: going on past an unfinished hour",
-			"window_start", w.start, "window_end", w.end, "error", err)
+			"window_start", w.start, "window_end", w.end, "error", hourErr)
 	}
 }
 
@@ -477,6 +488,11 @@ func syncHour(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQu
 			Value:      value,
 			RecordedAt: w.start, // the window the egress occurred in, not now()
 		})
+		if catchup.AlreadyStored(err) {
+			res.Deduped++
+			logAlreadyStored(ctx, appID, row.ModuleID, metric, value, w.start)
+			continue
+		}
 		if err != nil {
 			// Non-fatal: log + continue so one bad row doesn't abort the run.
 			res.countRowError(err)
@@ -564,6 +580,11 @@ func syncRequestRows(ctx context.Context, svc *usage.Service, w hourWindow, rows
 				Value:      count / requestsPerUnit,
 				RecordedAt: w.start,
 			})
+			if catchup.AlreadyStored(err) {
+				res.Deduped++
+				logAlreadyStored(ctx, key.appID, key.moduleID, metric, count/requestsPerUnit, w.start)
+				return
+			}
 			if err != nil {
 				res.countRowError(err)
 				slog.ErrorContext(ctx, "record infra request count failed",
@@ -681,6 +702,14 @@ func logRow(ctx context.Context, appID, rawModule, metric string, quantity float
 	slog.InfoContext(ctx, "egress row",
 		"app_id", appID, "module_id", module, "metric", metric,
 		"quantity", quantity, "window", window, "outcome", outcome)
+}
+
+// logAlreadyStored is the one line of a row that was stored before with another
+// value. It counts as stored: no try and no wait can change the first value.
+func logAlreadyStored(ctx context.Context, appID uuid.UUID, rawModule, metric string, quantity float64, window time.Time) {
+	slog.WarnContext(ctx, "egress row already stored with another value, the first one stays",
+		"app_id", appID, "module_id", egressModuleID(rawModule), "metric", metric,
+		"quantity_now", quantity, "window", window)
 }
 
 // logResult emits a single structured summary line for the sweep.

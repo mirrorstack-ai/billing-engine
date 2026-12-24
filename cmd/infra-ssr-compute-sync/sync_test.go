@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -83,6 +84,7 @@ type fakeStore struct {
 	failEventID string
 	now         time.Time            // the clock of the running sweep
 	ingested    map[string]time.Time // event_id -> when it was stored
+	waits       map[string]time.Time // catchup.History's waits
 }
 
 func newFakeStore() *fakeStore { return &fakeStore{events: map[string]usage.UsageEvent{}} }
@@ -91,7 +93,11 @@ func (f *fakeStore) InsertUsageEvent(_ context.Context, ev usage.UsageEvent) (bo
 	if f.insertErr != nil && ev.EventID == f.failEventID {
 		return false, f.insertErr
 	}
-	if _, exists := f.events[ev.EventID]; exists {
+	if old, exists := f.events[ev.EventID]; exists {
+		// As the real store: a known id with another payload is refused.
+		if !bytes.Equal(old.PayloadFingerprint, ev.PayloadFingerprint) {
+			return false, usage.ErrUsageEventConflict
+		}
 		return false, nil
 	}
 	if f.ingested == nil {

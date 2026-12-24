@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -34,7 +35,22 @@ func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time
 	return newest, h.err
 }
 
-func (h storeHistory) WaitingSince(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
+func (h storeHistory) WaitStart(_ context.Context, sync string, hour time.Time) (time.Time, error) {
+	return h.store.waits[sync+" "+hour.UTC().Format(time.RFC3339)], h.err
+}
+
+func (h storeHistory) StartWait(_ context.Context, sync string, hour, at time.Time) error {
+	key := sync + " " + hour.UTC().Format(time.RFC3339)
+	if h.store.waits == nil {
+		h.store.waits = map[string]time.Time{}
+	}
+	if h.store.waits[key].IsZero() {
+		h.store.waits[key] = at
+	}
+	return h.err
+}
+
+func (h storeHistory) FirstStored(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
 	var first time.Time
 	for id, ev := range h.store.events {
 		if !slices.Contains(metrics, ev.Metric) || !ev.RecordedAt.Equal(hour) {
@@ -332,4 +348,117 @@ func TestCatchUp_UnknownProgressStoresNothing(t *testing.T) {
 	assert.True(t, res.Failed)
 	assert.Empty(t, cf.queried)
 	assert.Empty(t, store.events)
+}
+
+// The source may give a higher number when an hour is read a second time. The
+// store keeps the first one and refuses the second: the hour is stored.
+func TestCatchUp_AHigherSecondReadingCountsAsStored(t *testing.T) {
+	for name, next := range map[string]struct{ last, run int }{
+		"after four quiet hours": {last: 4, run: 5},
+		"after a gap":            {last: 9, run: 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore()
+			cf := trafficFrom(-1, -1)
+			require.False(t, runAt(store, cf, 0).Failed)
+			cf = trafficFrom(next.last, next.last)
+			cf.rowsByStart[hour(-1)] = []cloudflare.EgressRow{
+				{AppID: appA.String(), Bytes: 2 * bytesPerGiB},
+				{AppID: appB.String(), Bytes: 2 * bytesPerGiB},
+			}
+
+			res := runAt(store, cf, next.run)
+
+			require.False(t, res.Failed, res.Err)
+			assert.Zero(t, res.RowErrors)
+			assert.Equal(t, 2, res.Deduped, "one try, both rows count as stored")
+			assert.True(t, stored(store, appA, next.last))
+			assert.Equal(t, 1.0, store.events[egressEventID(cdnEgressMetric, appA, "", hour(-1))].Value)
+		})
+	}
+}
+
+// A part that fails 3 or 4 hours before the run is waited for, also by the run
+// after it, which finds rows the first one stored.
+func TestCatchUp_TheLastHoursOfAGapKeepTheWait(t *testing.T) {
+	for _, gap := range []int{5, 6, 26} {
+		for _, back := range []int{3, 4} {
+			t.Run(fmt.Sprintf("gap %d, %d hours back", gap, back), func(t *testing.T) {
+				store := newFakeStore()
+				cf := trafficFrom(-3, gap+2)
+				require.False(t, runAt(store, cf, 0).Failed)
+				failed := gap - back
+				failHour(store, appA, failed)
+
+				for _, run := range []int{gap, gap + 1} {
+					require.True(t, runAt(store, cf, run).Failed)
+					require.False(t, stored(store, appB, failed+1), "the run at %d stays", run)
+				}
+				store.insertErr = nil
+				require.False(t, runAt(store, cf, gap+2).Failed)
+				assert.True(t, stored(store, appA, failed))
+			})
+		}
+	}
+}
+
+// The runs stop again right after the first one stopped. Its rows of the failed
+// hour were stored an hour after it began, and are still not from before the gap.
+func TestCatchUp_ARunDoesNotTakeItsOwnRowsForOldOnes(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 20)
+	require.False(t, runAt(store, cf, 0).Failed)
+	failHour(store, appA, 9)
+	require.True(t, runAt(store, cf, 10).Failed)
+
+	require.True(t, runAt(store, cf, 15).Failed)
+
+	assert.False(t, stored(store, appB, 10), "the run waits at hour 9")
+}
+
+// A run that stopped because a query failed started no wait, and may have stored
+// a part of the hour some hours after it began.
+func TestCatchUp_RowsStoredLateAreNotFromBeforeTheGap(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 12)
+	require.False(t, runAt(store, cf, 0).Failed)
+	cf.failRequest = map[time.Time]int{hour(6): catchup.Tries}
+	require.True(t, runAt(store, cf, 10).Failed)
+	require.True(t, stored(store, appA, 6))
+	store.refuse = func(ev usage.UsageEvent) error {
+		if ev.AppID == appB && ev.RecordedAt.Equal(hour(6)) {
+			return errors.New("insert refused")
+		}
+		return nil
+	}
+
+	require.True(t, runAt(store, cf, 11).Failed)
+
+	assert.False(t, stored(store, appA, 7), "the run waits at hour 6")
+}
+
+// One app in every hour: the failed part is all there is of its hour.
+func TestCatchUp_TheOnlyPartOfAnHourIsWaitedForADayToo(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 40)
+	for n := -3; n <= 40; n++ {
+		one := 0 // appA up to hour 4, appB after it
+		if n > 4 {
+			one = 1
+		}
+		cf.rowsByStart[hour(n)] = cf.rowsByStart[hour(n)][one : one+1]
+	}
+	require.False(t, runAt(store, cf, 0).Failed)
+	failHour(store, appA, 4)
+
+	for n := 10; n < 34; n++ {
+		require.True(t, runAt(store, cf, n).Failed)
+		require.False(t, stored(store, appB, 5), "run at hour %d", n)
+	}
+	require.True(t, runAt(store, cf, 34).Failed)
+
+	for n := 5; n <= 33; n++ {
+		assert.True(t, stored(store, appB, n), "hour %d", n)
+	}
+	assert.False(t, stored(store, appA, 4))
 }

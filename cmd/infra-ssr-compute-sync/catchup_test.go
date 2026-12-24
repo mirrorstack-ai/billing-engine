@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -34,7 +35,22 @@ func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time
 	return newest, h.err
 }
 
-func (h storeHistory) WaitingSince(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
+func (h storeHistory) WaitStart(_ context.Context, sync string, hour time.Time) (time.Time, error) {
+	return h.store.waits[sync+" "+hour.UTC().Format(time.RFC3339)], h.err
+}
+
+func (h storeHistory) StartWait(_ context.Context, sync string, hour, at time.Time) error {
+	key := sync + " " + hour.UTC().Format(time.RFC3339)
+	if h.store.waits == nil {
+		h.store.waits = map[string]time.Time{}
+	}
+	if h.store.waits[key].IsZero() {
+		h.store.waits[key] = at
+	}
+	return h.err
+}
+
+func (h storeHistory) FirstStored(_ context.Context, metrics []string, hour time.Time) (time.Time, error) {
 	var first time.Time
 	for id, ev := range h.store.events {
 		if !slices.Contains(metrics, ev.Metric) || !ev.RecordedAt.Equal(hour) {
@@ -59,7 +75,10 @@ type hourlyQuerier struct {
 	partial map[time.Time]string
 	// failures fails that many calls for the hour at the key.
 	failures map[time.Time]int
-	asked    [][2]time.Time
+	// late adds that many invocations to the hour at the key, as a later
+	// reading of an hour may.
+	late  map[time.Time]float64
+	asked [][2]time.Time
 }
 
 func (q *hourlyQuerier) GetMetricData(_ context.Context, queries []cwtypes.MetricDataQuery, start, end time.Time) ([]cwtypes.MetricDataResult, error) {
@@ -79,7 +98,7 @@ func (q *hourlyQuerier) GetMetricData(_ context.Context, queries []cwtypes.Metri
 			if t.Before(q.quietUntil) {
 				continue
 			}
-			value := 1000.0 // invocations
+			value := 1000.0 + q.late[t] // invocations
 			if strings.HasPrefix(aws.ToString(query.Id), "d") {
 				value = 5000 // ms
 			}
@@ -103,8 +122,12 @@ func hour(n int) time.Time { return base.Add(time.Duration(n) * time.Hour) }
 
 // runAt is one scheduled run, 17 minutes after the top of hour n.
 func runAt(store *fakeStore, q *hourlyQuerier, n int) ssrSyncResult {
+	return runWith(store, q, n, fnA, fnB)
+}
+
+func runWith(store *fakeStore, q *hourlyQuerier, n int, fns ...awslambdainv.SSRFunction) ssrSyncResult {
 	store.now = hour(n).Add(17 * time.Minute)
-	lister := &fakeLister{fns: []awslambdainv.SSRFunction{fnA, fnB}}
+	lister := &fakeLister{fns: fns}
 	return syncSSR(context.Background(), newSvc(store), lister, q, &storeBackedIdle{store: store}, history(store), store.now)
 }
 
@@ -278,4 +301,82 @@ func TestCatchUp_UnknownProgressStoresNothing(t *testing.T) {
 	assert.True(t, res.Failed)
 	assert.Empty(t, q.asked)
 	assert.Empty(t, store.events)
+}
+
+// CloudWatch may give a higher number when an hour is read a second time. The
+// store keeps the first one and refuses the second: the hour is stored.
+func TestCatchUp_AHigherSecondReadingCountsAsStored(t *testing.T) {
+	for name, run := range map[string]int{"without a gap": 1, "after a gap": 10} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore()
+			q := &hourlyQuerier{}
+			require.False(t, runAt(store, q, 0).Failed)
+			q.late = map[time.Time]float64{hour(-1): 1000}
+
+			res := runAt(store, q, run)
+
+			require.False(t, res.Failed, res.Err)
+			assert.Zero(t, res.RowErrors)
+			assert.True(t, stored(store, fnA, run-1))
+			got, _ := requestsOf(store, fnA, -1)
+			assert.Equal(t, 1.0, got)
+		})
+	}
+}
+
+// A function that fails 3 or 4 hours before the run is waited for, also by the
+// run after it, which finds rows the first one stored.
+func TestCatchUp_TheLastHoursOfAGapKeepTheWait(t *testing.T) {
+	for _, gap := range []int{5, 6, 26} {
+		for _, back := range []int{3, 4} {
+			t.Run(fmt.Sprintf("gap %d, %d hours back", gap, back), func(t *testing.T) {
+				store := newFakeStore()
+				q := &hourlyQuerier{}
+				require.False(t, runAt(store, q, 0).Failed)
+				failed := gap - back
+				q.partial = map[time.Time]string{hour(failed): fnA.FunctionName}
+
+				for _, run := range []int{gap, gap + 1} {
+					require.True(t, runAt(store, q, run).Failed)
+					require.False(t, stored(store, fnB, failed+1), "the run at %d stays", run)
+				}
+				q.partial = nil
+				require.False(t, runAt(store, q, gap+2).Failed)
+				assert.True(t, stored(store, fnA, failed))
+			})
+		}
+	}
+}
+
+// The runs stop again right after the first one stopped. Its rows of the failed
+// hour were stored an hour after it began, and are still not from before the gap.
+func TestCatchUp_ARunDoesNotTakeItsOwnRowsForOldOnes(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.partial = map[time.Time]string{hour(9): fnA.FunctionName}
+	require.True(t, runAt(store, q, 10).Failed)
+
+	require.True(t, runAt(store, q, 15).Failed)
+
+	assert.False(t, stored(store, fnB, 10), "the run waits at hour 9")
+}
+
+// One function only: the failed part is all there is of its hour.
+func TestCatchUp_TheOnlyPartOfAnHourIsWaitedForADayToo(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runWith(store, q, 0, fnA).Failed)
+	q.partial = map[time.Time]string{hour(4): fnA.FunctionName}
+
+	for n := 10; n < 34; n++ {
+		require.True(t, runWith(store, q, n, fnA).Failed)
+		require.False(t, stored(store, fnA, 5), "run at hour %d", n)
+	}
+	require.True(t, runWith(store, q, 34, fnA).Failed)
+
+	for n := 5; n <= 33; n++ {
+		assert.True(t, stored(store, fnA, n), "hour %d", n)
+	}
+	assert.False(t, stored(store, fnA, 4))
 }

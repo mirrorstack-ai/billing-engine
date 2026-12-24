@@ -79,6 +79,7 @@ type fakeStore struct {
 	now         time.Time                    // the clock of the running sweep
 	refuse      func(usage.UsageEvent) error // a non-nil answer refuses the insert
 	ingested    map[string]time.Time         // event_id -> when it was stored
+	waits       map[string]time.Time         // catchup.History's waits
 	events      map[string]usage.UsageEvent  // event_id → event (idempotency)
 	insertErr   error                        // if set, InsertUsageEvent fails for failEventID only
 	failEventID string                       // the one event_id whose insert errors (per-row RowErrors path)
@@ -96,6 +97,10 @@ func (f *fakeStore) InsertUsageEvent(_ context.Context, ev usage.UsageEvent) (bo
 	}
 	if f.insertErr != nil && ev.EventID == f.failEventID {
 		return false, f.insertErr // simulate a transient DB error for one row
+	}
+	// As the real store: a known id with another payload is refused.
+	if old, exists := f.events[ev.EventID]; exists && !bytes.Equal(old.PayloadFingerprint, ev.PayloadFingerprint) {
+		return false, usage.ErrUsageEventConflict
 	}
 	if _, exists := f.events[ev.EventID]; exists {
 		return false, nil // ON CONFLICT(event_id) DO NOTHING

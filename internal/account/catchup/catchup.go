@@ -1,8 +1,10 @@
 // Package catchup says which closed hours an infra sync reads after it has
 // missed some, and how long it waits at an hour it cannot finish.
 //
-// It keeps no state of its own: what the sync has stored in
-// ms_billing.usage_events is the only record of how far it got.
+// How far a sync got is what it has stored in ms_billing.usage_events. The one
+// thing kept besides is when a run first stopped at an hour for a failed part:
+// one row per such hour in ms_billing.webhook_events_processed, the schema's
+// ledger of things seen once.
 package catchup
 
 import (
@@ -12,18 +14,21 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
 )
 
 const (
 	// MaxBack is the oldest hour a run goes back to.
 	MaxBack = 7 * 24 * time.Hour
-	// MaxWait is how long a run stays at one hour it cannot finish.
+	// MaxWait is how long a run stays at an hour of which a part cannot be
+	// stored. A source that does not answer is waited for without this limit.
 	MaxWait = 24 * time.Hour
 	// Tries is how often a run tries an hour before it gives up on it.
 	Tries = 3
-	// NormalReach is more than the age an hour can have when a run without a
-	// gap stores it: the lookback plus the delay of the run itself.
-	NormalReach = 5 * time.Hour
+	// NormalReach is the lookback of both syncs. An hour first stored less than
+	// this after it began was one of the normal hours of the run that stored it.
+	NormalReach = 3 * time.Hour
 )
 
 // Start returns the first hour to read. end is the end of the newest closed
@@ -41,15 +46,30 @@ func Start(end time.Time, lookback int, newest time.Time) (from time.Time, gap b
 	return newest.UTC(), true
 }
 
-// MayPass reports whether a run stops waiting at a failed hour and goes on.
-func MayPass(now, waitingSince time.Time) bool {
-	return !waitingSince.IsZero() && now.Sub(waitingSince) >= MaxWait
+// StoredOnTime reports whether an hour was first stored while it was still one
+// of a normal run's hours.
+func StoredOnTime(hour, first time.Time) bool {
+	return !first.IsZero() && first.Sub(hour) < NormalReach
 }
 
-// StoredOnTime reports whether an hour was first stored while it was still one
-// of a normal run's hours, so before the gap that a run now catches up.
-func StoredOnTime(hour, since time.Time) bool {
-	return !since.IsZero() && since.Sub(hour) < NormalReach
+// PassFailedPart decides whether a catch-up run of sync goes on past an hour at
+// which the source answered but a part could not be stored. old says that rows
+// of the hour were stored on time, before the gap: the run goes on at once.
+// At any other hour it stays until MaxWait after the first run that stopped
+// there. waited says that this time is over.
+func PassFailedPart(ctx context.Context, h History, sync string, hour, at time.Time, old bool) (pass, waited bool, err error) {
+	since, err := h.WaitStart(ctx, sync, hour)
+	switch {
+	case err != nil:
+		return false, false, err
+	case since.IsZero() && old:
+		return true, false, nil
+	case since.IsZero():
+		return false, false, h.StartWait(ctx, sync, hour, at)
+	}
+	// A run already waits here, so the rows of the hour may be its own.
+	over := at.Sub(since) >= MaxWait
+	return over, over, nil
 }
 
 // Refused reports whether the database refuses a row for good: the organization
@@ -60,14 +80,27 @@ func Refused(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "55000"
 }
 
-// History answers what a sync has already stored. metrics names the sync: they
-// are the usage metrics only it records.
+// AlreadyStored reports that the event is stored with another value: the source
+// gave a different number on a later reading. The first one stays.
+func AlreadyStored(err error) bool {
+	var billingErr *billing.Error
+	return errors.As(err, &billingErr) && billingErr.Code == billing.CodeConflict
+}
+
+// History is what a sync keeps between runs. metrics are the usage metrics only
+// one sync records; sync is its name.
 type History interface {
 	// NewestHour returns the newest hour with an event, zero if there is none.
 	NewestHour(ctx context.Context, metrics []string) (time.Time, error)
-	// WaitingSince returns when the sync first stored something of hour, zero
-	// if it has stored nothing of it.
-	WaitingSince(ctx context.Context, metrics []string, hour time.Time) (time.Time, error)
+	// FirstStored returns when something of hour was first stored, zero if
+	// nothing of it is.
+	FirstStored(ctx context.Context, metrics []string, hour time.Time) (time.Time, error)
+	// WaitStart returns when a run first stopped at hour for a failed part,
+	// zero if none did.
+	WaitStart(ctx context.Context, sync string, hour time.Time) (time.Time, error)
+	// StartWait records that a run stopped at hour at the time at. An earlier
+	// record stays.
+	StartWait(ctx context.Context, sync string, hour, at time.Time) error
 }
 
 // PgHistory reads History from the billing database.
@@ -80,18 +113,40 @@ func NewPgHistory(pool *pgxpool.Pool) PgHistory { return PgHistory{pool: pool} }
 const newestHourSQL = `SELECT MAX(COALESCE(repointed_from, recorded_at))
 FROM ms_billing.usage_events WHERE metric = ANY($1)`
 
-const waitingSinceSQL = `SELECT MIN(ingested_at)
+const firstStoredSQL = `SELECT MIN(ingested_at)
 FROM ms_billing.usage_events
 WHERE metric = ANY($1) AND COALESCE(repointed_from, recorded_at) = $2`
+
+const waitStartSQL = `SELECT MIN(processed_at)
+FROM ms_billing.webhook_events_processed WHERE event_id = $1`
+
+const startWaitSQL = `INSERT INTO ms_billing.webhook_events_processed (event_id, event_type, processed_at)
+VALUES ($1, 'infra_sync.wait', $2) ON CONFLICT (event_id) DO NOTHING`
+
+// waitID cannot meet a webhook's id: those are the provider's own.
+func waitID(sync string, hour time.Time) string {
+	return "infra-sync-wait:" + sync + ":" + hour.UTC().Format(time.RFC3339)
+}
 
 // NewestHour implements History.
 func (h PgHistory) NewestHour(ctx context.Context, metrics []string) (time.Time, error) {
 	return h.instant(ctx, newestHourSQL, metrics)
 }
 
-// WaitingSince implements History.
-func (h PgHistory) WaitingSince(ctx context.Context, metrics []string, hour time.Time) (time.Time, error) {
-	return h.instant(ctx, waitingSinceSQL, metrics, hour.UTC())
+// FirstStored implements History.
+func (h PgHistory) FirstStored(ctx context.Context, metrics []string, hour time.Time) (time.Time, error) {
+	return h.instant(ctx, firstStoredSQL, metrics, hour.UTC())
+}
+
+// WaitStart implements History.
+func (h PgHistory) WaitStart(ctx context.Context, sync string, hour time.Time) (time.Time, error) {
+	return h.instant(ctx, waitStartSQL, waitID(sync, hour))
+}
+
+// StartWait implements History.
+func (h PgHistory) StartWait(ctx context.Context, sync string, hour, at time.Time) error {
+	_, err := h.pool.Exec(ctx, startWaitSQL, waitID(sync, hour), at.UTC())
+	return err
 }
 
 // instant scans one nullable timestamp; NULL is the zero time.
