@@ -116,6 +116,7 @@ func main() {
 	// dev cycle is a single batch.
 	at := time.Now().UTC()
 	runOrgAttachSweep(context.Background(), svc, at)
+	runPersonAttachSweep(context.Background(), svc, at)
 	runPlanChangeApply(context.Background(), svc, at)
 	res := runCycle(context.Background(), svc, at)
 	// Proration runs BEFORE the overage sweep. A Stripe creation charge resolves
@@ -549,6 +550,7 @@ func handler(svc *cycle.Service) func(context.Context, events.CloudWatchEvent) e
 			at = time.Now().UTC()
 		}
 		runOrgAttachSweep(ctx, svc, at.UTC())
+		runPersonAttachSweep(ctx, svc, at.UTC())
 		runPlanChangeApply(ctx, svc, at.UTC())
 		res := runCycle(ctx, svc, at.UTC())
 		// Proration runs BEFORE the overage sweep (see main): Stripe creations
@@ -786,6 +788,17 @@ func runUnactivatedRollup(ctx context.Context, svc unactivatedRoller, at time.Ti
 		res.UnpricedCustomMetrics += len(summary.UnpricedCustomMetrics)
 		res.UnactivatedRolledUp++
 	}
+}
+
+// runPersonAttachSweep is the personal twin of runOrgAttachSweep.
+func runPersonAttachSweep(ctx context.Context, svc *cycle.Service, at time.Time) {
+	summary, err := svc.SweepUnownedPersonUsage(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "personal usage attach sweep failed", "as_of", at, "error", err)
+		return
+	}
+	slog.InfoContext(ctx, "personal usage attach sweep complete", "as_of", at,
+		"people", summary.People, "repointed_events", summary.RepointedEvents, "failed", summary.Failed)
 }
 
 // runOrgAttachSweep runs before runCycle. The placement does not change which

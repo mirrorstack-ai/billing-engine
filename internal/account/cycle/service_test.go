@@ -33,6 +33,13 @@ type aggKey struct {
 }
 
 type fakeStore struct {
+	// The personal attach sweep: its work list, the events each account
+	// gets, the windows asked for, and one account whose repoint fails.
+	peopleUnowned    []uuid.UUID
+	personEvents     map[uuid.UUID]int64
+	personWindows    map[uuid.UUID]time.Time
+	errPersonRepoint uuid.UUID
+
 	// orgDistributors maps customer org -> distributor org (migration 053);
 	// orgDistributorSources carries the link provenance, defaulting to 'manual'.
 	orgDistributors       map[uuid.UUID]uuid.UUID
@@ -1039,6 +1046,21 @@ func (f *fakeStore) UnactivatedAccountsWithUsage(_ context.Context, _, _ time.Ti
 
 func (f *fakeStore) OrgsWithUnsweptUsage(_ context.Context) ([]uuid.UUID, error) {
 	return f.orgUnswept, nil
+}
+
+func (f *fakeStore) PeopleWithUnownedUsage(_ context.Context) ([]uuid.UUID, error) {
+	return f.peopleUnowned, nil
+}
+
+func (f *fakeStore) RepointPersonNullAccountEvents(_ context.Context, accountID uuid.UUID, windowStart time.Time) (int64, error) {
+	if accountID == f.errPersonRepoint {
+		return 0, errors.New("repoint failed")
+	}
+	if f.personWindows == nil {
+		f.personWindows = map[uuid.UUID]time.Time{}
+	}
+	f.personWindows[accountID] = windowStart
+	return f.personEvents[accountID], nil
 }
 
 func (f *fakeStore) AccountsWithUnbilledUsage(_ context.Context, _, _ time.Time) ([]uuid.UUID, error) {
