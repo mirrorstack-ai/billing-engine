@@ -87,8 +87,14 @@ func TestPgxStore_SetStripeCustomer_Found(t *testing.T) {
 	accountID, _, err := store.EnsureAccount(context.Background(), userID)
 	require.NoError(t, err)
 
-	err = store.SetStripeCustomer(context.Background(), accountID, "cus_test_x")
+	kept, err := store.SetStripeCustomer(context.Background(), accountID, "cus_test_x")
 	require.NoError(t, err)
+	require.Equal(t, "cus_test_x", kept)
+
+	// The first write stays.
+	kept, err = store.SetStripeCustomer(context.Background(), accountID, "cus_test_y")
+	require.NoError(t, err)
+	require.Equal(t, "cus_test_x", kept)
 
 	// Verify via a fresh EnsureAccount lookup.
 	_, sid, err := store.EnsureAccount(context.Background(), userID)
@@ -100,7 +106,7 @@ func TestPgxStore_SetStripeCustomer_NoRow_ReturnsErrAccountNotFound(t *testing.T
 	pool := testutil.NewTestDB(t)
 	store := billing.NewStore(pool)
 
-	err := store.SetStripeCustomer(context.Background(), uuid.New(), "cus_orphan")
+	_, err := store.SetStripeCustomer(context.Background(), uuid.New(), "cus_orphan")
 
 	require.Error(t, err)
 	require.True(t, errors.Is(err, billing.ErrAccountNotFound), "expected ErrAccountNotFound, got %v", err)

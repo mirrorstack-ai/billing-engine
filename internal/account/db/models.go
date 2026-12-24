@@ -1038,7 +1038,8 @@ type MsBillingUsageObservationRejection struct {
 }
 
 type MsBillingWebhookEventsProcessed struct {
-	EventID     string    `json:"event_id"`
-	EventType   string    `json:"event_type"`
-	ProcessedAt time.Time `json:"processed_at"`
+	EventID     string             `json:"event_id"`
+	EventType   string             `json:"event_type"`
+	ProcessedAt time.Time          `json:"processed_at"`
+	InWorkSince pgtype.Timestamptz `json:"in_work_since"`
 }
