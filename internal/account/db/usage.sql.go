@@ -1298,10 +1298,8 @@ type InsertUsageEventParams struct {
 // ordinary chargeable usage. The ON CONFLICT (event_id) DO NOTHING idempotency
 // is UNTOUCHED — dev_served rides along on the insert and, exactly like every
 // other column, a deduped retry never rewrites it.
-// source / run_id / stamped_price_micros are migration 095's sandbox trial
-// tag: NULL on every ordinary event. A sandbox_trial event is stored with
-// dev_served = true (the DB CHECK demands it), so it is recorded and priced and
-// never charged; stamped_price_micros freezes its raw unit price at ingest.
+// source / run_id / stamped_price_micros are migration 095's sandbox trial tag
+// (NULL on ordinary events); a tagged event is stored dev_served (a DB CHECK).
 func (q *Queries) InsertUsageEvent(ctx context.Context, arg InsertUsageEventParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertUsageEvent,
 		arg.EventID,
