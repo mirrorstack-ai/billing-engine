@@ -20,9 +20,9 @@ FROM (
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = $1::uuid
       AND app_id = $2::uuid
+      AND removed_at IS NULL
 ) ranked
 WHERE installed_at = $3::timestamptz
-  AND grace_resolved = false
   AND rn > $4::int
 ORDER BY installed_at, id
 `
@@ -69,9 +69,9 @@ FROM (
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = $1::uuid
       AND app_id = $2::uuid
+      AND removed_at IS NULL
 ) ranked
 WHERE installed_at = $3::timestamptz
-  AND grace_resolved = false
   AND charge_attempted_at IS NULL
   AND rn > $4::int
 ORDER BY installed_at, id
@@ -118,6 +118,7 @@ SELECT timer.app_id, app.plan, count(*)::bigint AS live_count
 FROM ms_billing.app_module_overage_timers timer
 JOIN ms_billing.apps app ON app.app_id = timer.app_id
 WHERE timer.account_id = $1::uuid
+  AND timer.removed_at IS NULL
 GROUP BY timer.app_id, app.plan
 ORDER BY timer.app_id
 `
@@ -163,6 +164,7 @@ SELECT count(*)::bigint AS rank
 FROM ms_billing.app_module_overage_timers
 WHERE account_id = $1::uuid
   AND app_id = $2::uuid
+  AND removed_at IS NULL
   AND (installed_at < $3::timestamptz
        OR (installed_at = $3::timestamptz AND id < $4::uuid))
 `
@@ -193,6 +195,7 @@ const ongoingModuleTimerCountsByApp = `-- name: OngoingModuleTimerCountsByApp :m
 SELECT app_id, count(*)::bigint AS ongoing_count
 FROM ms_billing.app_module_overage_timers
 WHERE account_id = $1::uuid
+  AND removed_at IS NULL
   AND installed_at < $2::timestamptz
   AND grace_expires_at < $2::timestamptz
 GROUP BY app_id
@@ -248,6 +251,7 @@ FROM (
            row_number() OVER (PARTITION BY app_id ORDER BY installed_at, id) AS rn
     FROM ms_billing.app_module_overage_timers
     WHERE account_id = $1::uuid
+      AND removed_at IS NULL
 ) ranked
 JOIN ms_billing.apps app ON app.app_id = ranked.app_id
 JOIN (
@@ -257,7 +261,6 @@ JOIN (
       ON m.ord = p.ord
 ) allowance ON allowance.plan = app.plan
 WHERE ranked.rn > allowance.modules_included
-  AND ranked.grace_resolved = false
   AND ranked.grace_expires_at > $4::timestamptz
   AND ranked.installed_at <> app.created_at
 GROUP BY ranked.app_id, app.name
