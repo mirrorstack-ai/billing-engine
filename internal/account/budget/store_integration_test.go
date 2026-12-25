@@ -4,6 +4,7 @@ package budget_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -104,6 +105,49 @@ func TestPgxStore_AISpend_TemplateAndAccountScopes(t *testing.T) {
 	got, err = store.AccountPeriodAISpendMicros(ctx, acct, start, end)
 	require.NoError(t, err)
 	require.EqualValues(t, 55_000, got, "the account read spans both apps")
+}
+
+// TestPgxStore_AppSpend_OneUserOnSevenVersionsCountsOnce: a spend limit counts a
+// user once, however many versions of the module ran while they were active, and
+// two users twice.
+func TestPgxStore_AppSpend_OneUserOnSevenVersionsCountsOnce(t *testing.T) {
+	pool := testutil.NewTestDB(t)
+	store := budget.NewStore(pool)
+	ctx := context.Background()
+	acct := seedAccountRow(t, pool, "user", uuid.New())
+	app, module := uuid.New(), uuid.New()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 1, 0)
+	_, err := pool.Exec(ctx, `
+		INSERT INTO ms_billing.metric_definitions (module_id, metric, kind, unit_price_micros, aggregation_key)
+		VALUES ($1, 'auth.signin', 'peak', 20000, 'subject')`, module)
+	require.NoError(t, err)
+	signIn := func(user string, version int) {
+		t.Helper()
+		_, err := pool.Exec(ctx, `
+			INSERT INTO ms_billing.usage_events
+			    (event_id, account_id, app_id, module_id, metric, kind, value, module_version,
+			     recorded_at, observation_version, subject, metadata, occurred_at, billable_at,
+			     aggregation_key, payload_fingerprint, occurrence_policy)
+			VALUES ($1, $2, $3, $4, 'auth.signin', 'peak', 1, $5, $6, 2, $7, '{}'::json,
+			        $6, $6, 'subject', $8, 'on_time')`,
+			uuid.NewString(), acct, app, module, fmt.Sprintf("v1.0.%d", version),
+			start.AddDate(0, 0, version), user, make([]byte, 32))
+		require.NoError(t, err)
+	}
+	spend := func() int64 {
+		t.Helper()
+		got, err := store.AppPeriodSpendMicros(ctx, app, budget.CategoryAll, "", start, end)
+		require.NoError(t, err)
+		return got
+	}
+
+	for v := 0; v < 7; v++ {
+		signIn("one-user", v)
+	}
+	require.EqualValues(t, 20_000, spend(), "one user, one price")
+	signIn("second-user", 6)
+	require.EqualValues(t, 40_000, spend())
 }
 
 // TestPgxStore_Budgets_TemplateRowsAndOrgResolution pins the migration-084

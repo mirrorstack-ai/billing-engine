@@ -387,6 +387,37 @@ func TestGetAppBill_CatalogErrorDecoratesNothingAndKeepsTheBill(t *testing.T) {
 	require.NotNil(t, resp.ModuleInfraLines, "never null on the wire")
 }
 
+// A line with usage carries the price that billed it, as the store read it, not
+// the catalog's: 9360 for 11.5 thousand tokens of two models is 813.9 each.
+func TestGetAppBill_UnitPriceIsThePriceThatBilledTheLine(t *testing.T) {
+	store := newFakeStore()
+	owner := uuid.New()
+	store.accounts[owner] = uuid.New()
+	billed := func(price float64) *float64 { return &price }
+	twoModels := appInfraLine("infra.ai.input.tokens", "ai", 1000, 11.5, 9_360)
+	twoModels.BilledUnitPriceMicros = billed(9_360 / 11.5)
+	store.appInfraBillRows = []usage.AppInfraUsage{twoModels}
+
+	plain, own := uuid.New(), uuid.New()
+	plainLine := moduleInfraLine(plain, "infra.compute.walltime.ms", "", 20, nil, 2, 24_000)
+	plainLine.BilledUnitPriceMicros = billed(12_000)
+	ownLine := moduleInfraLine(own, "infra.compute.walltime.ms", "", 20, i64(50), 2, 72)
+	ownLine.BilledUnitPriceMicros = billed(36) // the daily run froze it at 30, before the module asked 50
+	store.appModuleInfraBillRows = []usage.AppModuleInfraUsage{plainLine, ownLine}
+	store.moduleInfraCatalog = catalogRows(map[uuid.UUID]map[string]int64{
+		own: {"infra.compute.walltime.ms": 50},
+	}, plain, own)
+
+	resp := billWithInstalled(t, store, owner)
+
+	line := resp.InfraLines[0]
+	require.InDelta(t, float64(line.ChargedMicros), line.CustomerUnitPriceMicros*line.BillableQuantity, 1e-6)
+	require.InDelta(t, 12_000, resp.ModuleInfraLines[0].CustomerUnitPriceMicros, 1e-9)
+	require.Nil(t, resp.ModuleInfraLines[0].ModuleCustomerUnitPriceMicros)
+	require.InDelta(t, 24, resp.ModuleInfraLines[1].CustomerUnitPriceMicros, 1e-9, "the platform's own price stays beside it")
+	require.InDelta(t, 36, *resp.ModuleInfraLines[1].ModuleCustomerUnitPriceMicros, 1e-9)
+}
+
 // One markup constant. The Go fraction and every `* N / M` literal in the infra
 // queries must agree, or the displayed customer price drifts from the charge.
 func TestInfraMarkup_MatchesTheSQLLiteral(t *testing.T) {
