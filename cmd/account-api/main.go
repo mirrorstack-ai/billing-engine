@@ -489,8 +489,10 @@ func (d *dispatcher) dispatch(ctx context.Context, action string, requestPayload
 	}
 }
 
-// buildResponse normalizes a service result into the wire envelope.
-// Unknown error types collapse to INTERNAL.
+// buildResponse normalizes a service result into the wire envelope. Unknown
+// error types collapse to INTERNAL with a fixed message: their text is written
+// for an operator and can name internals, and api-platform shows Message to the
+// person in the browser. The text goes to the log instead.
 func buildResponse(resp any, err error) rpcResponse {
 	if err == nil {
 		return rpcResponse{OK: true, Response: resp}
@@ -499,8 +501,12 @@ func buildResponse(resp any, err error) rpcResponse {
 	if errors.As(err, &be) {
 		return rpcResponse{OK: false, Error: &rpcResponseError{Code: string(be.Code), Message: be.Message}}
 	}
-	return rpcResponse{OK: false, Error: &rpcResponseError{Code: string(billing.CodeInternal), Message: err.Error()}}
+	slog.Error("untyped error answered as INTERNAL", "error", err)
+	return rpcResponse{OK: false, Error: &rpcResponseError{Code: string(billing.CodeInternal), Message: internalErrorMessage}}
 }
+
+// internalErrorMessage is what a caller reads for an error with no billing.Code.
+const internalErrorMessage = "internal error"
 
 // httpStatusForError maps a billing.Code to the HTTP status the local
 // dev path returns. Production lambda.Invoke ignores HTTP status —

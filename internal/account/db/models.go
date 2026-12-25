@@ -986,6 +986,8 @@ type MsBillingUsageAggregate struct {
 	AggregationKey    pgtype.Text         `json:"aggregation_key"`
 	// Migration 073: this billable line is tunnel-served developer usage. charged_micros IS computed and snapshotted (the console shows it), but the row is excluded from every money sum: arrears, settlement income, budgets, backlog disclosure, invoice reconciliation.
 	DevServed bool `json:"dev_served"`
+	// true = the rollup could not bill this line (its amount is out of range) and stored it at 0 so the rest of the account's bill goes out. false = priced normally, including a line that really costs 0.
+	SetAside bool `json:"set_aside"`
 }
 
 type MsBillingUsageEvent struct {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -73,11 +74,6 @@ type fakeStore struct {
 	// and catalog when the row carries a module_version — mirrors the
 	// pgxStore's version-first resolution.
 	versionPrices map[string]int64
-	// inactiveModelPrices models metric_model_prices rows that EXIST but were
-	// retired (active=false). A model in this set returns ErrInactiveModelPrice
-	// (the rollup fails loud) rather than silently falling back to the catalog,
-	// mirroring the pgxStore's active-flag handling.
-	inactiveModelPrices map[string]bool // metric/model → retired
 	// settlement inputs
 	incomes    []cycle.ModuleIncome
 	visibility map[uuid.UUID]cycle.Visibility
@@ -405,7 +401,6 @@ func newFakeStore() *fakeStore {
 		prices:                    map[string]int64{},
 		modelPrices:               map[string]int64{},
 		versionPrices:             map[string]int64{},
-		inactiveModelPrices:       map[string]bool{},
 		visibility:                map[uuid.UUID]cycle.Visibility{},
 		periodID:                  uuid.New(),
 		aggregates:                map[aggKey]cycle.MetricAggregate{},
@@ -494,9 +489,6 @@ func (f *fakeStore) MetricPriceMicros(_ context.Context, moduleID uuid.UUID, met
 		if !usage.IsAdmittedTaskGPUModel(model) {
 			return 0, false, cycle.ErrTaskGPUModelPrice
 		}
-		if f.inactiveModelPrices[modelPriceKey(metric, model)] {
-			return 0, false, cycle.ErrTaskGPUModelPrice
-		}
 		if p, ok := f.modelPrices[modelPriceKey(metric, model)]; ok && p > 0 {
 			return p, true, nil
 		}
@@ -512,11 +504,9 @@ func (f *fakeStore) MetricPriceMicros(_ context.Context, moduleID uuid.UUID, met
 	}
 	// Per-model price wins when the event carries a model (migration 018); a miss
 	// falls back to the (module, metric) catalog price, mirroring the pgxStore. A
-	// RETIRED per-model row (active=false) fails loud rather than falling back.
+	// RETIRED per-model row prices like any other row, so the fake has no flag for
+	// it: retired_model_price_internal_test.go covers the pgxStore's own branch.
 	if model != "" {
-		if f.inactiveModelPrices[modelPriceKey(metric, model)] {
-			return 0, false, cycle.ErrInactiveModelPrice
-		}
 		if p, ok := f.modelPrices[modelPriceKey(metric, model)]; ok {
 			return p, true, nil
 		}
@@ -2668,17 +2658,80 @@ func TestRollupPeriod_InfraMarkupSingleRound(t *testing.T) {
 	require.EqualValues(t, 2, a.ChargedMicros) // round_half_up(0.1×13×12/10)=round(1.56)=2
 }
 
-func TestRollupPeriod_OverflowRejected(t *testing.T) {
-	// B2 regression: a quantity × price that exceeds int64 micros must error,
-	// not silently wrap to a wrong (possibly negative) charge. 1e12 × 50_000_000
-	// = 5e19 > int64 max (~9.22e18).
+func TestRollupPeriod_OneBadLineIsSetAsideAndTheOthersAreBilled(t *testing.T) {
+	// One line with 1e300 between two good ones. It is stored at 0 with the mark
+	// and its measured quantity, never wrapped to a wrong charge, and the two
+	// good lines are billed exactly as they are without it.
+	app, mod := uuid.New(), uuid.New()
+	bad := "1" + strings.Repeat("0", 300)
+	for _, tc := range []struct {
+		name string
+		raw  cycle.RawAggregate
+	}{
+		{"sum of 1e300", rawAgg(app, mod, "broken", usage.KindSum, bad)},
+		{"peak of 1e300", rawAgg(app, mod, "broken", usage.KindPeak, bad)},
+		{"just past int64 (1e12 x 50,000,000)", rawAgg(app, mod, "broken", usage.KindSum, "1000000000000")},
+		{"fits int64, above the line maximum", rawAgg(app, mod, "broken", usage.KindSum, "20000001")},
+		{"reserved metric with markup", rawAgg(app, mod, "infra.broken", usage.KindSum, bad)},
+	} {
+		for pos := range 3 {
+			t.Run(fmt.Sprintf("%s at position %d", tc.name, pos), func(t *testing.T) {
+				logs := captureSlog(t)
+				store := newFakeStore()
+				good := []cycle.RawAggregate{
+					rawAgg(app, mod, "orders.placed", usage.KindSum, "4"),
+					rawAgg(app, mod, "orders.paid", usage.KindSum, "2"),
+				}
+				store.raws = slices.Insert(good, pos, tc.raw)
+				store.prices[priceKey(mod, "orders.placed")] = 50_000
+				store.prices[priceKey(mod, "orders.paid")] = 1_000
+				store.prices[priceKey(mod, tc.raw.Metric)] = 50_000_000
+
+				resp, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
+				require.NoError(t, err)
+				require.EqualValues(t, 202_000, resp.TotalChargedMicros, "the good lines are billed in full")
+				require.Equal(t, 1, resp.SetAsideLines)
+				require.Len(t, resp.Aggregates, 3)
+				for i, a := range resp.Aggregates {
+					require.Equal(t, i == pos, a.SetAside, a.Metric)
+				}
+				require.Zero(t, resp.Aggregates[pos].ChargedMicros)
+				require.Zero(t, resp.Aggregates[pos].RawCostMicros)
+				require.Equal(t, tc.raw.BillableQuantity, resp.Aggregates[pos].BillableQuantity)
+				require.EqualValues(t, 50_000_000, resp.Aggregates[pos].UnitPriceMicros)
+				require.Equal(t, 1, strings.Count(logs.String(), "usage line set aside at 0"), "one log line")
+			})
+		}
+	}
+}
+
+func TestRollupPeriod_ALineAtTheMaximumIsBilled(t *testing.T) {
+	// 20,000,000 x 50,000,000 micros = 1e15, the maximum itself.
 	store := newFakeStore()
 	app, mod := uuid.New(), uuid.New()
-	store.raws = []cycle.RawAggregate{rawAgg(app, mod, "orders.placed", usage.KindSum, "1000000000000")}
+	store.raws = []cycle.RawAggregate{rawAgg(app, mod, "orders.placed", usage.KindSum, "20000000")}
 	store.prices[priceKey(mod, "orders.placed")] = 50_000_000
 
-	_, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
-	requireCode(t, err, billing.CodeInternal)
+	resp, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
+	require.NoError(t, err)
+	require.EqualValues(t, 1_000_000_000_000_000, resp.TotalChargedMicros)
+	require.Zero(t, resp.SetAsideLines)
+	require.False(t, resp.Aggregates[0].SetAside)
+}
+
+func TestRollupPeriod_ABadTunnelLineIsSetAsideToo(t *testing.T) {
+	store := newFakeStore()
+	app, mod := uuid.New(), uuid.New()
+	tunnel := rawAgg(app, mod, "orders.placed", usage.KindSum, "1"+strings.Repeat("0", 300))
+	tunnel.DevServed = true
+	store.raws = []cycle.RawAggregate{tunnel, rawAgg(app, mod, "orders.placed", usage.KindSum, "4")}
+	store.prices[priceKey(mod, "orders.placed")] = 50_000
+
+	resp, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
+	require.NoError(t, err)
+	require.EqualValues(t, 200_000, resp.TotalChargedMicros)
+	require.Zero(t, resp.DevServedChargedMicros)
+	require.Equal(t, 1, resp.SetAsideLines)
 }
 
 func TestRollupPeriod_KindsCarriedThrough(t *testing.T) {
@@ -2999,7 +3052,7 @@ func TestRollupPeriod_TaskGPUUnknownModelCannotUseHistoricalPriceOrCatalogFallba
 
 	_, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "active exact price")
+	require.Contains(t, err.Error(), "exact price")
 }
 
 func TestRollupPeriod_TaskGPUAdmittedModelFailsWhenExactRowIsMissing(t *testing.T) {
@@ -3011,7 +3064,7 @@ func TestRollupPeriod_TaskGPUAdmittedModelFailsWhenExactRowIsMissing(t *testing.
 
 	_, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "active exact price")
+	require.Contains(t, err.Error(), "exact price")
 }
 
 func TestRollupPeriod_TaskGPURejectsNonPositiveExactPrice(t *testing.T) {
@@ -3026,7 +3079,7 @@ func TestRollupPeriod_TaskGPURejectsNonPositiveExactPrice(t *testing.T) {
 
 			_, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
 			require.Error(t, err)
-			require.Contains(t, err.Error(), "positive active exact price")
+			require.Contains(t, err.Error(), "positive exact price")
 		})
 	}
 }
@@ -3103,25 +3156,6 @@ func TestRollupPeriod_AITokensFallbackToDefinitionWhenNoModelPrice(t *testing.T)
 	a := resp.Aggregates[0]
 	require.EqualValues(t, 1000, a.UnitPriceMicros, "missing per-model price falls back to the catalog row")
 	require.EqualValues(t, 3600, a.ChargedMicros)
-}
-
-func TestRollupPeriod_RetiredModelPriceFailsLoud(t *testing.T) {
-	// A per-model price that EXISTS but was RETIRED (active=false) must NOT
-	// silently fall back to the cheaper catalog floor and under-bill — it fails
-	// the cycle loud. This is the asymmetry the money review flagged: a MISSING
-	// row falls back (legitimate unpriced-model), a RETIRED row fails. Here Sonnet
-	// input is retired and the cheaper Haiku-floor catalog price (1000) is present
-	// as the would-be silent fallback; the rollup must error instead of using it.
-	store := newFakeStore()
-	app := uuid.New()
-	sentinel := usage.PlatformInfraModuleID()
-	store.raws = []cycle.RawAggregate{rawAggModel(app, sentinel, "infra.ai.input.tokens", usage.KindSum, modelSonnet, "2")}
-	store.inactiveModelPrices[modelPriceKey("infra.ai.input.tokens", modelSonnet)] = true
-	store.prices[priceKey(sentinel, "infra.ai.input.tokens")] = 1000 // would-be silent fallback — must NOT be used
-
-	_, err := cycle.NewService(store, nil).RollupPeriod(context.Background(), uuid.New(), periodStart, periodEnd)
-	require.Error(t, err, "a retired per-model price must fail the cycle, not silently under-bill")
-	require.Contains(t, err.Error(), "RETIRED")
 }
 
 func TestRollupPeriod_InfraAINoModelUsesDefinition(t *testing.T) {

@@ -117,10 +117,10 @@ func (s *Service) recordUsage(ctx context.Context, req RecordUsageRequest, timin
 	if req.ModuleID == uuid.Nil {
 		return nil, billing.InvalidInput("module_id required")
 	}
-	if req.Metric == "" {
-		return nil, billing.InvalidInput("metric required")
+	if err := validateMetricName(req.Metric); err != nil {
+		return nil, billing.InvalidInput(err.Error())
 	}
-	// Non-negative + finite value guard (design Axis 1: meters never carry
+	// Non-negative + finite + bounded value guard (design Axis 1: meters never carry
 	// negative or non-finite quantities; the SDK validates too, but this
 	// is the authoritative server-side gate).
 	if math.IsNaN(req.Value) || math.IsInf(req.Value, 0) {
@@ -128,6 +128,9 @@ func (s *Service) recordUsage(ctx context.Context, req RecordUsageRequest, timin
 	}
 	if req.Value < 0 {
 		return nil, billing.InvalidInput("value must be non-negative")
+	}
+	if req.Value > maxUsageValue {
+		return nil, billing.InvalidInput("value exceeds the maximum of 1e15 per event")
 	}
 	if isReservedMetric(req.Metric) {
 		return nil, billing.InvalidInput("metric uses a reserved platform namespace (platform.* / infra.* are platform-measured and cannot be self-reported)")
@@ -704,8 +707,8 @@ func (s *Service) SetMetricDefinitions(ctx context.Context, req SetMetricDefinit
 	// (design §1) requires the catalog be fully-or-nothing.
 	defs := make([]MetricDeclaration, 0, len(req.Metrics))
 	for _, m := range req.Metrics {
-		if m.Metric == "" {
-			return nil, billing.InvalidInput("metric required")
+		if err := validateMetricName(m.Metric); err != nil {
+			return nil, billing.InvalidInput(err.Error())
 		}
 		if isReservedMetric(m.Metric) {
 			return nil, billing.InvalidInput("metric uses a reserved platform namespace (platform.* / infra.* are platform-measured and cannot be declared by a module): " + m.Metric)
@@ -776,8 +779,8 @@ func (s *Service) SetMetricVersionPrices(ctx context.Context, req SetMetricVersi
 	// mirrors SetMetricDefinitions' validate-then-upsert shape.
 	prices := make([]MetricVersionPrice, 0, len(req.Prices))
 	for _, p := range req.Prices {
-		if p.Metric == "" {
-			return nil, billing.InvalidInput("metric required")
+		if err := validateMetricName(p.Metric); err != nil {
+			return nil, billing.InvalidInput(err.Error())
 		}
 		if p.ModuleVersion == "" {
 			return nil, billing.InvalidInput("module_version required")

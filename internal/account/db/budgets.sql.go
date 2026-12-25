@@ -238,7 +238,7 @@ type AppPeriodAISpendMicrosParams struct {
 // (the platform-infra sentinel for RecordInfraUsage events), else 0. A RETIRED
 // model row (active = false) still prices at its own rate here: this feeds a
 // CAP check, where pricing a retired model at a cheaper fallback would let
-// spend slip under the ceiling — the rollup separately fails loud on it.
+// spend slip under the ceiling. The rollup bills it at the same rate.
 // Same window, same dev_served exclusion, same subject-aggregation shape as
 // AppPeriodSpendMicros so category='ai' and category='all' agree on the events.
 // @template_key ” = the app's whole AI spend; a key = that template's events

@@ -6,7 +6,9 @@ services:
       POSTGRES_PASSWORD: mirrorstack
       POSTGRES_DB: mirrorstack
     ports:
-      - "5432:5432"
+      # Loopback only: the password above is a public default, so the test
+      # database must not listen on the local network.
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d/migrations:ro

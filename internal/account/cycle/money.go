@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/mirrorstack-ai/billing-engine/internal/account/usage"
 )
 
 // Money in this package is integer micro-dollars (1e-6 USD), end to end. The
@@ -52,6 +54,56 @@ func chargedMicros(quantity string, unitPriceMicros int64, num, den int) (int64,
 	product := new(big.Rat).Mul(qty, new(big.Rat).SetInt64(unitPriceMicros))
 	scaled := new(big.Rat).Mul(product, big.NewRat(int64(num), int64(den)))
 	return roundRatHalfUp(scaled)
+}
+
+// maxLineMicros is the most one usage line of one period may cost: 1e15 micros,
+// US$1 billion, the cap the budget engine already puts on a limit (migration
+// 014). An amount above it is a broken number, not a bill. The bound also keeps
+// the period total far from the int64 edge, so which line is set aside depends
+// on that line alone and never on the order the lines are read in.
+const maxLineMicros = 1_000_000_000_000_000
+
+// lineMicros prices one rolled-up line: raw_cost = pricedQuantity × unit_price,
+// and charged = the same product with the markup applied in ONE rounding pass
+// (NOT a second round on raw_cost, see chargedMicros). An error means the line
+// has no billable amount; the caller sets that line aside and goes on.
+//
+// pricedQuantity is the quantity ACTUALLY fed into raw_cost/charged: for peak it
+// is the version's MAX window-prorated by (window_v / P) — a genuinely NEW
+// factor, since peak's original price convention had ZERO time-weighting (see
+// RollupPeakKind's query comment). Every other kind (time_weighted, count, sum)
+// prices its raw billable_quantity UNCHANGED: time_weighted's byte-hours
+// integral is already fully time-weighted (scaling it again would
+// double-normalize — see RollupTimeWeightedKind's query comment), and the
+// additive kinds were never prorated. The PERSISTED billable_quantity always
+// stays the raw, unscaled representative level — proration is pricing-only.
+//
+// KEYED peak (aggregation_key="subject", e.g. monthly active users) is prorated
+// by the SAME factor (core-v2#1665): its per-version line sums the subjects seen
+// under that version, and a subject who stays active across N version handoffs is
+// in all N lines — at 100% each that was N x the period price. Σ window_v == P
+// (RollupKeyedPeakKind), so the same subject across any number of versions totals
+// exactly one period price.
+func lineMicros(raw RawAggregate, unitPriceMicros int64, num, den int, periodSeconds *big.Rat) (rawCost, charged int64, err error) {
+	pricedQuantity := raw.BillableQuantity
+	if raw.Kind == usage.KindPeak {
+		pricedQuantity, err = prorateLevelQuantity(raw.BillableQuantity, raw.ActiveSeconds, periodSeconds)
+		if err != nil {
+			return 0, 0, fmt.Errorf("compute window-prorated peak quantity: %w", err)
+		}
+	}
+	rawCost, err = rawCostMicros(pricedQuantity, unitPriceMicros)
+	if err != nil {
+		return 0, 0, fmt.Errorf("compute raw cost: %w", err)
+	}
+	charged, err = chargedMicros(pricedQuantity, unitPriceMicros, num, den)
+	if err != nil {
+		return 0, 0, fmt.Errorf("compute charged cost: %w", err)
+	}
+	if rawCost < 0 || charged < 0 || rawCost > maxLineMicros || charged > maxLineMicros {
+		return 0, 0, fmt.Errorf("line amount %d micros is outside 0..%d", charged, int64(maxLineMicros))
+	}
+	return rawCost, charged, nil
 }
 
 // periodSecondsRat returns the EXACT rollup period length in seconds, as a

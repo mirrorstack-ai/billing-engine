@@ -929,6 +929,56 @@ func TestRecordUsage_FreshInsert(t *testing.T) {
 	require.Len(t, store.events, 1)
 }
 
+func TestRecordUsage_RefusesAValueOrANameOverTheMaximum(t *testing.T) {
+	longest := strings.Repeat("m", 128)
+	for _, tc := range []struct {
+		name   string
+		edit   func(*usage.RecordUsageRequest)
+		refuse bool
+	}{
+		{"value 1e300", func(r *usage.RecordUsageRequest) { r.Value = 1e300 }, true},
+		{"value just over 1e15", func(r *usage.RecordUsageRequest) { r.Value = 1e15 + 1 }, true},
+		{"value 1e15", func(r *usage.RecordUsageRequest) { r.Value = 1e15 }, false},
+		{"name of 129 bytes", func(r *usage.RecordUsageRequest) { r.Metric = longest + "m" }, true},
+		{"name of 128 bytes", func(r *usage.RecordUsageRequest) { r.Metric = longest }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			req := validRecord()
+			tc.edit(&req)
+			declare(store, req, usage.KindSum)
+
+			resp, err := newService(store).RecordUsage(context.Background(), req)
+			if tc.refuse {
+				requireCode(t, err, billing.CodeInvalidInput)
+				require.Empty(t, store.events, "a refused event is not stored")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, resp.Recorded)
+		})
+	}
+}
+
+func TestMetricCatalog_RefusesANameOverTheMaximum(t *testing.T) {
+	// A name that no event could carry is refused when it is declared, not later.
+	long := strings.Repeat("m", 129)
+	store := newFakeStore()
+	_, err := newService(store).SetMetricDefinitions(context.Background(), usage.SetMetricDefinitionsRequest{
+		ModuleID: uuid.New(),
+		Metrics:  []usage.MetricDef{{Metric: long, Kind: usage.KindCount, Active: true}},
+	})
+	requireCode(t, err, billing.CodeInvalidInput)
+	require.Empty(t, store.defs)
+
+	_, err = newService(store).SetMetricVersionPrices(context.Background(), usage.SetMetricVersionPricesRequest{
+		ModuleID: uuid.New(),
+		Prices:   []usage.MetricVersionPriceDef{{Metric: long, ModuleVersion: "v1", UnitPriceMicros: 1}},
+	})
+	requireCode(t, err, billing.CodeInvalidInput)
+	require.Empty(t, store.versionPrices)
+}
+
 func TestRecordUsage_IdempotentRetry(t *testing.T) {
 	store := newFakeStore()
 	req := validRecord()

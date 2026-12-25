@@ -496,7 +496,8 @@ func (s *Service) observeWalletMutation(ctx context.Context, accountID uuid.UUID
 //  3. prices each aggregate per the pricing plane: a custom metric at its
 //     declared unit_price with NO markup (10/10); a reserved infra.* /
 //     platform.* metric at cost × 12/10 (those rows arrive in PR #10, but the
-//     plane logic is implemented),
+//     plane logic is implemented). A line whose amount cannot be billed is
+//     stored at 0 with the set_aside mark (migration 099) and the others go on,
 //  4. snapshots unit_price + the markup multiplier + raw_cost + charged onto
 //     usage_aggregates via an idempotent upsert keyed (period, app, module,
 //     metric, model, module_version, aggregation_key, dev_served) — a re-run
@@ -552,13 +553,7 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 		priceMicros, priced, err := s.store.MetricPriceMicros(ctx, raw.ModuleID, raw.Metric, raw.Model, raw.ModuleVersion)
 		if err != nil {
 			if errors.Is(err, ErrTaskGPUModelPrice) {
-				return nil, billing.Internal("infra.task.gpu.hours requires an admitted model with a positive active exact price; refusing every fallback for model "+raw.Model, err)
-			}
-			// A RETIRED per-model price (active=false) must fail the cycle loud,
-			// not silently fall back to the cheaper catalog floor and under-bill
-			// the retired model. Surface it as a distinct, ops-actionable error.
-			if errors.Is(err, ErrInactiveModelPrice) {
-				return nil, billing.Internal("infra metric "+raw.Metric+" has a RETIRED per-model price for model "+raw.Model+" (active=false) — re-activate or re-price it in metric_model_prices; refusing to silently bill the catalog fallback", err)
+				return nil, billing.Internal("infra.task.gpu.hours requires an admitted model with a positive exact price; refusing every fallback for model "+raw.Model, err)
 			}
 			return nil, billing.Internal("metric price lookup failed", err)
 		}
@@ -597,43 +592,21 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 			}
 		}
 
-		// pricedQuantity is the quantity ACTUALLY fed into raw_cost/charged: for
-		// peak it is the version's MAX window-prorated by (window_v / P) — a
-		// genuinely NEW factor, since peak's pre-this-PR price convention had
-		// ZERO time-weighting (see RollupPeakKind's query comment). Every other
-		// kind (time_weighted, count, sum) prices its raw billable_quantity
-		// UNCHANGED: time_weighted's byte-hours integral is already fully
-		// time-weighted (scaling it again would double-normalize — see
-		// RollupTimeWeightedKind's query comment), and the additive kinds were
-		// never prorated. The PERSISTED billable_quantity (below) always stays
-		// the raw, unscaled representative level — proration is pricing-only.
-		//
-		// KEYED peak (aggregation_key="subject", e.g. monthly active users) is
-		// prorated by the SAME factor (core-v2#1665): its per-version line sums
-		// the subjects seen under that version, and a subject who stays active
-		// across N version handoffs is in all N lines — at 100% each that was N x
-		// the period price. Σ window_v == P (RollupKeyedPeakKind), so the same
-		// subject across any number of versions totals exactly one period price.
-		pricedQuantity := raw.BillableQuantity
-		if raw.Kind == usage.KindPeak {
-			pricedQuantity, err = prorateLevelQuantity(raw.BillableQuantity, raw.ActiveSeconds, periodSeconds)
-			if err != nil {
-				return nil, billing.Internal("compute window-prorated peak quantity failed", err)
-			}
-		}
-
-		// raw_cost = pricedQuantity × unit_price (the un-marked-up cost,
-		// snapshotted for reproducibility); charged applies the markup in ONE
-		// rounding pass over the full product (NOT a second round on raw_cost)
-		// so a fractional quantity bills the single declared round (see
-		// chargedMicros).
-		rawCost, err := rawCostMicros(pricedQuantity, priceMicros)
-		if err != nil {
-			return nil, billing.Internal("compute raw cost failed", err)
-		}
-		charged, err := chargedMicros(pricedQuantity, priceMicros, num, den)
-		if err != nil {
-			return nil, billing.Internal("compute charged cost failed", err)
+		// raw_cost is snapshotted un-marked-up for reproducibility; charged
+		// carries the markup. A line whose amount cannot be billed is set aside
+		// at 0 with the set_aside mark, so one bad number never holds the
+		// account's other lines hostage. Its quantity and unit price are stored as
+		// measured, so the row itself says what was not billed.
+		rawCost, charged, err := lineMicros(raw, priceMicros, num, den, periodSeconds)
+		setAside := err != nil
+		if setAside {
+			rawCost, charged = 0, 0
+			summary.SetAsideLines++
+			slog.ErrorContext(ctx, "usage line set aside at 0: its amount cannot be billed; the account's other lines are billed",
+				"account_id", accountID, "period_id", periodID, "app_id", raw.AppID,
+				"module_id", raw.ModuleID, "metric", raw.Metric, "model", raw.Model,
+				"module_version", raw.ModuleVersion, "dev_served", raw.DevServed,
+				"unit_price_micros", priceMicros, "error", err)
 		}
 
 		agg := MetricAggregate{
@@ -655,6 +628,7 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 			MarkupDen:        den,
 			RawCostMicros:    rawCost,
 			ChargedMicros:    charged,
+			SetAside:         setAside,
 		}
 		// active_seconds/period_days (migration 044) are the window-proration
 		// reproducibility snapshot: populated only when the rollup actually
@@ -677,9 +651,9 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 		// than filtered by a later reader) so that anything summing this
 		// struct's one obvious field cannot bill a tunnel by accident.
 		//
-		// Guard the cross-metric sum: each charged is non-negative + int64, so a
-		// wrap shows as the sum going DOWN. Per-metric overflow is already caught
-		// in chargedMicros; this catches the (impossible-at-real-scale) total.
+		// Guard the cross-metric sum: lineMicros bounds each charged to
+		// [0, maxLineMicros], so a wrap shows as the sum going DOWN and needs more
+		// than 9,000 lines that are all at the maximum.
 		if raw.DevServed {
 			if summary.DevServedChargedMicros+charged < summary.DevServedChargedMicros {
 				return nil, billing.Internal("period dev-served charged total overflows int64 micros", nil)
