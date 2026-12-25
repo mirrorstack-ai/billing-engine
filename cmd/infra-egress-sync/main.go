@@ -39,9 +39,9 @@
 //     never needs Lambda or a scheduler.
 //
 // Lookback: each run sweeps the last `lookbackHours` CLOSED hour buckets ending
-// at the top of the hour containing the trigger time. The lookback (> the
-// schedule interval) bounds catch-up after a missed run; the deterministic
-// event_id makes the overlap free (already-recorded windows dedupe).
+// at the top of the hour containing the trigger time; the deterministic
+// event_id makes the overlap free (already-recorded windows dedupe). After a
+// longer gap a run goes back to the newest stored hour (package catchup).
 //
 // Spec: docs-temp/milestone-d-meter/design.md §3a / §5 (cdn-worker + module
 // runtime) / §6 build order PR #10c.
@@ -49,6 +49,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -58,6 +60,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/mirrorstack-ai/billing-engine/internal/account/billing"
+	"github.com/mirrorstack-ai/billing-engine/internal/account/catchup"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/credit/rollout"
 	"github.com/mirrorstack-ai/billing-engine/internal/account/intentcutover"
@@ -131,30 +134,36 @@ const billedStage = "prod"
 // (infra.egress.api.bytes / infra.event.bytes, migration 020).
 const bytesPerGiB = 1024 * 1024 * 1024
 
-// lookbackHours is how many CLOSED hour buckets each run sweeps, ending at the
-// top of the trigger hour. Chosen > the schedule interval so a missed/late run
-// catches up; the deterministic event_id makes the overlap a no-op (re-ingested
+// lookbackHours is how many CLOSED hour buckets each run sweeps at least, ending
+// at the top of the trigger hour. The overlap repairs a part that failed in an
+// earlier run; the deterministic event_id makes it a no-op otherwise (re-ingested
 // windows dedupe via ON CONFLICT DO NOTHING).
 //
-// SAFE SCHEDULE INTERVAL: this value only bounds catch-up if it covers at least
-// one missed run, so the EventBridge schedule MUST be <= lookbackHours-1 hours
-// (i.e. with lookbackHours=3 the schedule must be hourly or 2-hourly; a 3h+
-// cadence leaves a permanent gap on any single missed invocation). The schedule
-// interval is committed alongside this binary in the IaC — keep the two in sync.
+// SAFE SCHEDULE INTERVAL: the repair needs at least one overlapping run, so the
+// EventBridge schedule MUST be <= lookbackHours-1 hours. The schedule interval
+// is committed alongside this binary in the IaC — keep the two in sync.
 const lookbackHours = 3
+
+// chunkHours is how much of a gap one query asks about before reading it hour
+// by hour: a quiet day then costs one query, not 48, and a long quiet gap
+// still fits into one run.
+const chunkHours = 24
+
+// egressMetrics are the metrics only this puller records.
+var egressMetrics = []string{cdnEgressMetric, ssrEgressMetric, cdnRequestMetric, cdnR2ReadMetric}
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	svc, cf := buildDeps()
+	svc, cf, history := buildDeps()
 
 	if config.IsLambda() {
-		lambda.Start(handler(svc, cf))
+		lambda.Start(handler(svc, cf, history))
 		return
 	}
 
 	// Local one-shot run: sweep the closed windows ending at the current hour,
 	// then exit. No HTTP listener — the sync is a single batch invocation.
-	res := syncEgress(context.Background(), svc, cf, time.Now().UTC())
+	res := syncEgress(context.Background(), svc, cf, history, time.Now().UTC())
 	logResult(context.Background(), "infra-egress-sync local run complete", res)
 	if res.Failed {
 		os.Exit(1)
@@ -165,7 +174,7 @@ func main() {
 // client from config. CF_ANALYTICS_API_TOKEN is the READ-ONLY CF token (held
 // only here, never at the edge); CF_ACCOUNT_ID scopes the dataset. Both are
 // required — a missing one exits at startup (config.MustEnv), never mid-run.
-func buildDeps() (*usage.Service, cloudflare.AnalyticsQuerier) {
+func buildDeps() (*usage.Service, cloudflare.AnalyticsQuerier, catchup.History) {
 	pool := config.MustPgxPool()
 	candidate := rollout.FromEnv(rollout.ComponentWorker, true)
 	schemaReady := false
@@ -258,19 +267,19 @@ func buildDeps() (*usage.Service, cloudflare.AnalyticsQuerier) {
 		config.MustEnv("CF_ANALYTICS_API_TOKEN"),
 		config.MustEnv("CF_ACCOUNT_ID"),
 	)
-	return svc, cf
+	return svc, cf, catchup.NewPgHistory(pool)
 }
 
 // handler is the Lambda entrypoint for an EventBridge-scheduled invocation. The
 // CloudWatchEvent carries no window (the scheduler fires on a cron), so the
 // handler derives the closed-hour lookback from the event time.
-func handler(svc *usage.Service, cf cloudflare.AnalyticsQuerier) func(context.Context, events.CloudWatchEvent) error {
+func handler(svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History) func(context.Context, events.CloudWatchEvent) error {
 	return func(ctx context.Context, ev events.CloudWatchEvent) error {
 		at := ev.Time
 		if at.IsZero() {
 			at = time.Now().UTC()
 		}
-		res := syncEgress(ctx, svc, cf, at.UTC())
+		res := syncEgress(ctx, svc, cf, history, at.UTC())
 		logResult(ctx, "infra-egress-sync lambda run complete", res)
 		// A CF query error fails the run (so the exit code / Lambda error
 		// surfaces it for retry); per-row record errors are logged + counted
@@ -290,106 +299,233 @@ type syncResult struct {
 	Deduped   int // events that hit ON CONFLICT (already recorded)
 	Skipped   int // rows skipped for an empty / unparseable app_id
 	RowErrors int // per-row RecordInfraUsage errors (logged, non-fatal)
+	Refused   int // of RowErrors, rows the database refuses for good
 	// The request pass (billing-engine#212): rows of the second query, the
 	// (app, module) request events recorded, and the rows dropped for a
 	// non-prod stage (or an empty one — pre-cdn-worker#58 rows).
 	RequestRows     int
 	RequestRecorded int
 	RequestSkipped  int
-	Failed          bool  // a CF query error aborted a window (run exits non-zero)
-	Err             error // the first fatal (CF query) error, for the Lambda return
+	Failed          bool  // an hour was not finished (run exits non-zero)
+	Err             error // the first fatal error, for the Lambda return
+}
+
+// countRowError tallies one row that could not be recorded.
+func (r *syncResult) countRowError(err error) {
+	r.RowErrors++
+	if catchup.Refused(err) {
+		r.Refused++
+	}
 }
 
 // syncEgress sweeps the last lookbackHours CLOSED hour windows ending at the top
 // of the hour containing `at`, queries Cloudflare per window, and records each
 // (app, module) egress total via RecordInfraUsage with a deterministic event_id.
 //
-// A CF query error for a window is FATAL (returns immediately with Failed) so a
-// partial sweep never half-records — the next run re-sweeps the same windows and
-// the deterministic event_id dedupes whatever did land. A per-row record error
-// is logged + counted but never aborts the window (one bad row mustn't drop the
-// rest of the batch).
-func syncEgress(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, at time.Time) syncResult {
+// Without a gap, a CF query error is FATAL (returns immediately with Failed) and
+// a per-row record error is logged + counted but never aborts the window (one
+// bad row mustn't drop the rest of the batch). The next run re-reads both.
+//
+// After a gap (the newest stored hour is older than the lookback) the run goes
+// hour by hour from that hour: see catchUp.
+func syncEgress(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History, at time.Time) syncResult {
 	var res syncResult
 
-	for _, w := range closedHourWindows(at, lookbackHours) {
-		rows, err := cf.QueryEgressWindow(ctx, egressDataset, w.start, w.end)
-		if err != nil {
-			// Fatal: abort the sweep cleanly. No partial double-write — the
-			// deterministic event_id makes the next run's re-query idempotent.
-			slog.ErrorContext(ctx, "cloudflare egress query failed",
-				"window_start", w.start, "window_end", w.end, "error", err)
-			res.Failed = true
-			res.Err = err
-			return res
-		}
-		res.Windows++
-
-		for _, row := range rows {
-			res.Rows++
-			appID, err := uuid.Parse(row.AppID)
-			if err != nil || appID == uuid.Nil {
-				// Skip a row with an empty / garbage app_id — it can't be
-				// attributed to a billing account. Logged at debug volume so a
-				// flood of unattributable rows doesn't drown the log.
-				res.Skipped++
-				slog.DebugContext(ctx, "skipping egress row with unparseable app_id",
-					"app_id", row.AppID, "module_id", row.ModuleID, "window_start", w.start)
-				logRow(ctx, row.AppID, row.ModuleID, "", row.Bytes, w.start, outcomeSkipped)
-				continue
-			}
-
-			// Branch the METRIC (and, for the ssr branch only, the emitted
-			// VALUE's unit) on blob2 alone — the grouping/query above is
-			// untouched, every row still yields exactly one RecordInfraUsage
-			// call. Static-file rows (blob2 empty or a real module_id) are
-			// byte-for-byte unchanged from before this PR.
-			metric, value := egressMetricAndValue(row.ModuleID, row.Bytes)
-
-			// No owner: egress rows carry no principal; the event records as a
-			// lazy NULL-account event backfilled on conversion (design §8). The
-			// omitted OwnerUserID/OwnerOrgID (uuid.Nil) is deliberate, not missing.
-			resp, err := svc.RecordInfraUsage(ctx, usage.RecordInfraUsageRequest{
-				EventID:    egressEventID(metric, appID, row.ModuleID, w.start),
-				AppID:      appID,
-				ModuleID:   egressModuleID(row.ModuleID),
-				Metric:     metric,
-				Value:      value,
-				RecordedAt: w.start, // the window the egress occurred in, not now()
-			})
-			if err != nil {
-				// Non-fatal: log + continue so one bad row doesn't abort the run.
-				res.RowErrors++
-				slog.ErrorContext(ctx, "record infra egress failed",
-					"app_id", appID, "module_id", row.ModuleID, "metric", metric,
-					"window_start", w.start, "bytes", row.Bytes, "error", err)
-				continue
-			}
-			if resp.Recorded {
-				res.Recorded++
-				logRow(ctx, appID.String(), row.ModuleID, metric, value, w.start, outcomeRecorded)
-			} else {
-				res.Deduped++
-				logRow(ctx, appID.String(), row.ModuleID, metric, value, w.start, outcomeDeduped)
-			}
-		}
-
-		// THE REQUEST PASS (billing-engine#212). A second query over the same
-		// closed window, grouped by tier and stage; a query error is fatal for
-		// the same reason as above. Rows are folded per (app, module) in Go
-		// so each metric stays ONE event per (app, module, window) — the same
-		// id shape as the byte event, and idempotent the same way.
-		requestRows, err := cf.QueryRequestWindow(ctx, egressDataset, w.start, w.end)
-		if err != nil {
-			slog.ErrorContext(ctx, "cloudflare request query failed",
-				"window_start", w.start, "window_end", w.end, "error", err)
-			res.Failed = true
-			res.Err = err
-			return res
-		}
-		syncRequestRows(ctx, svc, w, requestRows, &res)
+	newest, err := history.NewestHour(ctx, egressMetrics)
+	if err != nil {
+		// Reading the normal hours anyway would move the newest stored hour
+		// past a gap, and the gap would never be read.
+		slog.ErrorContext(ctx, "newest stored egress hour lookup failed", "error", err)
+		res.Failed = true
+		res.Err = err
+		return res
 	}
+	end := at.UTC().Truncate(time.Hour)
+	from, gap := catchup.Start(end, lookbackHours, newest)
+	windows := closedHourWindows(at, int(end.Sub(from)/time.Hour))
+	if gap {
+		slog.WarnContext(ctx, "egress sync catching up after a gap", "from", from, "to", end)
+		catchUp(ctx, svc, cf, history, at, newest, activeWindows(ctx, cf, windows), &res)
+		return res
+	}
+
+	for _, w := range windows {
+		if err := syncHour(ctx, svc, cf, w, false, &res); err != nil {
+			res.Failed = true
+			res.Err = err
+			return res
+		}
+	}
+	catchup.ReachedEnd(ctx, history, egressSync)
 	return res
+}
+
+// activeWindows drops the chunks of a gap that hold no datapoint at all. A
+// chunk whose query fails is kept and read hour by hour.
+func activeWindows(ctx context.Context, cf cloudflare.AnalyticsQuerier, windows []hourWindow) []hourWindow {
+	var active []hourWindow
+	for len(windows) > 0 {
+		chunk := windows[:min(chunkHours, len(windows))]
+		windows = windows[len(chunk):]
+		rows, err := cf.QueryEgressWindow(ctx, egressDataset, chunk[0].start, chunk[len(chunk)-1].end)
+		if err == nil && len(rows) == 0 {
+			continue
+		}
+		active = append(active, chunk...)
+	}
+	return active
+}
+
+// egressSync names this sync's wait (catchup.History).
+const egressSync = "egress"
+
+// catchUp records the hours of a gap, oldest first. An hour with a failure is
+// tried again; its other parts are stored either way. If it still fails:
+//
+//   - a query to the source failed: the run stops there, however long that
+//     lasts, so that the next run begins with the same hour;
+//   - the source answered and a row could not be stored: the run stops there
+//     too, until catchup.MaxWait after the sync began to wait. Then it logs
+//     the missing part, goes on, and does not wait again in this run. The
+//     newest hour of before the gap is passed at once (catchup.PassFailedPart).
+//
+// A run that gets to the last hour ends the wait.
+//
+// A run with an unfinished hour ends with an error.
+func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History, at, newest time.Time, windows []hourWindow, res *syncResult) {
+	// Only the newest stored hour can hold rows from before this run. Ask before
+	// the run stores rows of its own.
+	first, err := history.FirstStored(ctx, egressMetrics, newest)
+	if err != nil {
+		slog.ErrorContext(ctx, "newest stored egress hour lookup failed", "error", err)
+		res.Failed = true
+		res.Err = err
+		return
+	}
+	onTime := catchup.StoredOnTime(newest, first)
+	waited := false
+	for _, w := range windows {
+		var queryErr, hourErr error
+		for try := 0; try < catchup.Tries; try++ {
+			failedRows := res.RowErrors - res.Refused
+			queryErr = syncHour(ctx, svc, cf, w, true, res)
+			hourErr = queryErr
+			if hourErr == nil && res.RowErrors-res.Refused > failedRows {
+				hourErr = errors.New("egress rows could not be recorded")
+			}
+			if hourErr == nil {
+				break
+			}
+		}
+		if hourErr == nil {
+			continue
+		}
+
+		res.Failed = true
+		if res.Err == nil {
+			res.Err = fmt.Errorf("egress hour %s is not complete: %w", w.start.Format(time.RFC3339), hourErr)
+		}
+		if queryErr != nil {
+			slog.ErrorContext(ctx, "egress catch-up stops at an hour the source did not answer",
+				"window_start", w.start, "error", queryErr)
+			return
+		}
+		if !waited {
+			pass, over, err := catchup.PassFailedPart(ctx, history, egressSync, at, onTime && w.start.Equal(newest))
+			if !pass {
+				slog.ErrorContext(ctx, "egress catch-up stops at an unfinished hour",
+					"window_start", w.start, "error", errors.Join(hourErr, err))
+				return
+			}
+			waited = over
+		}
+		slog.ErrorContext(ctx, "egress usage MISSING: going on past an unfinished hour",
+			"window_start", w.start, "window_end", w.end, "error", hourErr)
+	}
+	catchup.ReachedEnd(ctx, history, egressSync)
+}
+
+// syncHour records one hour: the byte rows, then the request rows. It returns
+// the query error, if any; row errors are counted in res. A failed byte query
+// ends the hour at once unless finish is set.
+func syncHour(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, w hourWindow, finish bool, res *syncResult) error {
+	rows, bytesErr := cf.QueryEgressWindow(ctx, egressDataset, w.start, w.end)
+	if bytesErr != nil {
+		slog.ErrorContext(ctx, "cloudflare egress query failed",
+			"window_start", w.start, "window_end", w.end, "error", bytesErr)
+		if !finish {
+			return bytesErr
+		}
+	} else {
+		res.Windows++
+	}
+
+	for _, row := range rows {
+		res.Rows++
+		appID, err := uuid.Parse(row.AppID)
+		if err != nil || appID == uuid.Nil {
+			// Skip a row with an empty / garbage app_id — it can't be
+			// attributed to a billing account. Logged at debug volume so a
+			// flood of unattributable rows doesn't drown the log.
+			res.Skipped++
+			slog.DebugContext(ctx, "skipping egress row with unparseable app_id",
+				"app_id", row.AppID, "module_id", row.ModuleID, "window_start", w.start)
+			logRow(ctx, row.AppID, row.ModuleID, "", row.Bytes, w.start, outcomeSkipped)
+			continue
+		}
+
+		// Branch the METRIC (and, for the ssr branch only, the emitted
+		// VALUE's unit) on blob2 alone — the grouping/query above is
+		// untouched, every row still yields exactly one RecordInfraUsage
+		// call. Static-file rows (blob2 empty or a real module_id) are
+		// byte-for-byte unchanged from before this PR.
+		metric, value := egressMetricAndValue(row.ModuleID, row.Bytes)
+
+		// No owner: egress rows carry no principal; the event records as a
+		// lazy NULL-account event backfilled on conversion (design §8). The
+		// omitted OwnerUserID/OwnerOrgID (uuid.Nil) is deliberate, not missing.
+		resp, err := svc.RecordInfraUsage(ctx, usage.RecordInfraUsageRequest{
+			EventID:    egressEventID(metric, appID, row.ModuleID, w.start),
+			AppID:      appID,
+			ModuleID:   egressModuleID(row.ModuleID),
+			Metric:     metric,
+			Value:      value,
+			RecordedAt: w.start, // the window the egress occurred in, not now()
+		})
+		if catchup.AlreadyStored(err) {
+			res.Deduped++
+			logAlreadyStored(ctx, appID, row.ModuleID, metric, value, w.start)
+			continue
+		}
+		if err != nil {
+			// Non-fatal: log + continue so one bad row doesn't abort the run.
+			res.countRowError(err)
+			slog.ErrorContext(ctx, "record infra egress failed",
+				"app_id", appID, "module_id", row.ModuleID, "metric", metric,
+				"window_start", w.start, "bytes", row.Bytes, "error", err)
+			continue
+		}
+		if resp.Recorded {
+			res.Recorded++
+			logRow(ctx, appID.String(), row.ModuleID, metric, value, w.start, outcomeRecorded)
+		} else {
+			res.Deduped++
+			logRow(ctx, appID.String(), row.ModuleID, metric, value, w.start, outcomeDeduped)
+		}
+	}
+
+	// THE REQUEST PASS (billing-engine#212). A second query over the same
+	// closed window, grouped by tier and stage. Rows are folded per (app,
+	// module) in Go so each metric stays ONE event per (app, module, window) —
+	// the same id shape as the byte event, and idempotent the same way.
+	requestRows, err := cf.QueryRequestWindow(ctx, egressDataset, w.start, w.end)
+	if err != nil {
+		slog.ErrorContext(ctx, "cloudflare request query failed",
+			"window_start", w.start, "window_end", w.end, "error", err)
+		return errors.Join(bytesErr, err)
+	}
+	syncRequestRows(ctx, svc, w, requestRows, res)
+	return bytesErr
 }
 
 // requestKey is one (app, module) group of the request pass.
@@ -448,8 +584,13 @@ func syncRequestRows(ctx context.Context, svc *usage.Service, w hourWindow, rows
 				Value:      count / requestsPerUnit,
 				RecordedAt: w.start,
 			})
+			if catchup.AlreadyStored(err) {
+				res.Deduped++
+				logAlreadyStored(ctx, key.appID, key.moduleID, metric, count/requestsPerUnit, w.start)
+				return
+			}
 			if err != nil {
-				res.RowErrors++
+				res.countRowError(err)
 				slog.ErrorContext(ctx, "record infra request count failed",
 					"app_id", key.appID, "module_id", key.moduleID, "metric", metric,
 					"window_start", w.start, "count", count, "error", err)
@@ -565,6 +706,14 @@ func logRow(ctx context.Context, appID, rawModule, metric string, quantity float
 	slog.InfoContext(ctx, "egress row",
 		"app_id", appID, "module_id", module, "metric", metric,
 		"quantity", quantity, "window", window, "outcome", outcome)
+}
+
+// logAlreadyStored is the one line of a row that was stored before with another
+// value. It counts as stored: no try and no wait can change the first value.
+func logAlreadyStored(ctx context.Context, appID uuid.UUID, rawModule, metric string, quantity float64, window time.Time) {
+	slog.WarnContext(ctx, "egress row already stored with another value, the first one stays",
+		"app_id", appID, "module_id", egressModuleID(rawModule), "metric", metric,
+		"quantity_now", quantity, "window", window)
 }
 
 // logResult emits a single structured summary line for the sweep.

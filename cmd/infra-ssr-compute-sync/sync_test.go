@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -81,6 +82,9 @@ type fakeStore struct {
 	events      map[string]usage.UsageEvent
 	insertErr   error
 	failEventID string
+	now         time.Time            // the clock of the running sweep
+	ingested    map[string]time.Time // event_id -> when it was stored
+	waits       map[string]time.Time // catchup.History's waits
 }
 
 func newFakeStore() *fakeStore { return &fakeStore{events: map[string]usage.UsageEvent{}} }
@@ -89,9 +93,17 @@ func (f *fakeStore) InsertUsageEvent(_ context.Context, ev usage.UsageEvent) (bo
 	if f.insertErr != nil && ev.EventID == f.failEventID {
 		return false, f.insertErr
 	}
-	if _, exists := f.events[ev.EventID]; exists {
+	if old, exists := f.events[ev.EventID]; exists {
+		// As the real store: a known id with another payload is refused.
+		if !bytes.Equal(old.PayloadFingerprint, ev.PayloadFingerprint) {
+			return false, usage.ErrUsageEventConflict
+		}
 		return false, nil
 	}
+	if f.ingested == nil {
+		f.ingested = map[string]time.Time{}
+	}
+	f.ingested[ev.EventID] = f.now
 	f.events[ev.EventID] = ev
 	return true, nil
 }
@@ -233,7 +245,7 @@ func TestSyncSSR_RecordsBothMetricsPerFunctionWindow(t *testing.T) {
 	}}
 	idle := &fakeIdle{idle: map[string]bool{}}
 
-	res := syncSSR(context.Background(), newSvc(store), lister, querier, idle, at)
+	res := syncSSR(context.Background(), newSvc(store), lister, querier, idle, history(store), at)
 	if res.Failed {
 		t.Fatalf("res.Failed = true, err=%v", res.Err)
 	}
@@ -290,7 +302,7 @@ func TestSyncSSR_IdlePrefilterSkipsConfirmedIdleFunctions(t *testing.T) {
 		},
 	}}
 
-	res := syncSSR(context.Background(), newSvc(newFakeStore()), lister, querier, idle, at)
+	res := syncSSR(context.Background(), newSvc(newFakeStore()), lister, querier, idle, history(newFakeStore()), at)
 	if res.SkippedIdle != 1 {
 		t.Errorf("SkippedIdle = %d, want 1", res.SkippedIdle)
 	}
@@ -351,7 +363,9 @@ func TestSyncSSR_IdleThenResumeAcrossRuns(t *testing.T) {
 		},
 	}}
 
-	res1 := syncSSR(context.Background(), newSvc(store), lister, querier1, idle, run1At)
+	// An empty history: this test is about the idle pre-filter of a normal run,
+	// and a newest stored hour four hours back would be a gap (no pre-filter).
+	res1 := syncSSR(context.Background(), newSvc(store), lister, querier1, idle, history(newFakeStore()), run1At)
 	if res1.SkippedIdle != 0 {
 		t.Fatalf("run1 SkippedIdle = %d, want 0 — the function must NOT be skipped: window[1]/window[2]'s own preceding hours (window[0]/window[1]) have no recorded history yet, so they cannot be confirmed idle", res1.SkippedIdle)
 	}
@@ -389,7 +403,7 @@ func TestSyncSSR_IdleThenResumeAcrossRuns(t *testing.T) {
 		},
 	}}
 
-	res2 := syncSSR(context.Background(), newSvc(store), lister, querier2, idle, run2At)
+	res2 := syncSSR(context.Background(), newSvc(store), lister, querier2, idle, history(store), run2At)
 	if res2.SkippedIdle != 0 {
 		t.Fatalf("run2 SkippedIdle = %d, want 0 — the function is genuinely active", res2.SkippedIdle)
 	}
@@ -436,7 +450,7 @@ func TestSyncSSR_BatchErrorIsolatesRemainingBatches(t *testing.T) {
 	}
 	idle := &fakeIdle{idle: map[string]bool{}}
 
-	res := syncSSR(context.Background(), newSvc(newFakeStore()), lister, querier, idle, at)
+	res := syncSSR(context.Background(), newSvc(newFakeStore()), lister, querier, idle, history(newFakeStore()), at)
 	if res.Failed {
 		t.Fatalf("res.Failed = true — a single batch error must NOT fail the whole run")
 	}
@@ -456,7 +470,7 @@ func TestSyncSSR_EnumerationFailureIsFatal(t *testing.T) {
 	querier := &fakeQuerier{}
 	idle := &fakeIdle{}
 
-	res := syncSSR(context.Background(), newSvc(newFakeStore()), lister, querier, idle, at)
+	res := syncSSR(context.Background(), newSvc(newFakeStore()), lister, querier, idle, history(newFakeStore()), at)
 	if !res.Failed {
 		t.Error("res.Failed = false, want true when ListSSRFunctions errors")
 	}
@@ -482,7 +496,7 @@ func TestSyncSSR_RowErrorIsNonFatalAndCounted(t *testing.T) {
 	}}
 	idle := &fakeIdle{idle: map[string]bool{}}
 
-	res := syncSSR(context.Background(), newSvc(store), lister, querier, idle, at)
+	res := syncSSR(context.Background(), newSvc(store), lister, querier, idle, history(store), at)
 	if res.Failed {
 		t.Fatalf("res.Failed = true, want false (a row error is never fatal)")
 	}

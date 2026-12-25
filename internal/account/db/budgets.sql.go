@@ -78,16 +78,12 @@ type AccountPeriodSandboxSpendMicrosParams struct {
 }
 
 // AccountPeriodSandboxSpendMicros is the spend the `sandbox` budget category
-// measures (migration 095): every event of ONE account whose source is
-// sandbox_trial, compute (infra.sandbox.*) and model tokens (infra.ai.*)
-// together, in [start, end). Each event is priced at the unit price STAMPED on
-// it at ingest, never at the live catalog, so a price edit made afterwards
-// cannot move the cap. The price is the raw cost basis, the same basis as the
-// ai budget queries above (the infra markup is applied at rollup, never here),
-// which makes the cap a statement about what MirrorStack really pays.
-// An event without the tag is not counted, and the account filter means one
-// org's cap never sees another org's events. A NULL stamped price counts 0 only
-// because the DB CHECK makes it impossible on a tagged row.
+// measures (migration 095): one account's source = sandbox_trial events (compute
+// and model tokens together) in [start, end), each at the unit price STAMPED on
+// it at ingest, so a later price edit cannot move the cap. Raw cost basis, like
+// the ai queries above (the markup is applied at rollup): what MirrorStack really
+// pays. Untagged events are not counted, and the account filter keeps one org's
+// cap blind to another's events.
 func (q *Queries) AccountPeriodSandboxSpendMicros(ctx context.Context, arg AccountPeriodSandboxSpendMicrosParams) (pgtype.Numeric, error) {
 	row := q.db.QueryRow(ctx, accountPeriodSandboxSpendMicros, arg.AccountID, arg.BillableAt, arg.BillableAt_2)
 	var total_raw_cost_micros pgtype.Numeric

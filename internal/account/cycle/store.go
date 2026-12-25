@@ -433,6 +433,14 @@ type Store interface {
 	// repointed_from (migration 041). Returns the swept-event count.
 	RepointOrgNullAccountEvents(ctx context.Context, orgID, accountID uuid.UUID, windowStart time.Time) (int64, error)
 
+	// PeopleWithUnownedUsage lists the activated personal accounts whose own
+	// apps hold usage without an account, from since on.
+	PeopleWithUnownedUsage(ctx context.Context, since time.Time) ([]uuid.UUID, error)
+
+	// RepointPersonNullAccountEvents folds that usage, from since on, into
+	// accountID, under the same window rule as RepointOrgNullAccountEvents.
+	RepointPersonNullAccountEvents(ctx context.Context, accountID uuid.UUID, since, windowStart time.Time) (int64, error)
+
 	// OrgLiveAppIDs lists the org's live roster rows — the attach sweep
 	// reconciles each one's timers after account_id backfills.
 	OrgLiveAppIDs(ctx context.Context, orgID uuid.UUID) ([]uuid.UUID, error)
@@ -4325,6 +4333,37 @@ func (s *pgxStore) AttachOrgAppsToAccount(ctx context.Context, orgID, accountID 
 }
 
 func (s *pgxStore) RepointOrgNullAccountEvents(ctx context.Context, orgID, accountID uuid.UUID, windowStart time.Time) (int64, error) {
+	return s.repointIntoOpenWindow(ctx, accountID, windowStart, func(q *db.Queries, start time.Time) (int64, error) {
+		return q.RepointOrgNullAccountEvents(ctx, db.RepointOrgNullAccountEventsParams{
+			AccountID:   accountID.String(),
+			WindowStart: start,
+			OrgID:       orgID.String(),
+		})
+	})
+}
+
+func (s *pgxStore) PeopleWithUnownedUsage(ctx context.Context, since time.Time) ([]uuid.UUID, error) {
+	rows, err := s.q.PeopleWithUnownedUsage(ctx, since)
+	if err != nil {
+		return nil, err
+	}
+	return parseUUIDs(rows)
+}
+
+func (s *pgxStore) RepointPersonNullAccountEvents(ctx context.Context, accountID uuid.UUID, since, windowStart time.Time) (int64, error) {
+	return s.repointIntoOpenWindow(ctx, accountID, windowStart, func(q *db.Queries, start time.Time) (int64, error) {
+		return q.RepointPersonNullAccountEvents(ctx, db.RepointPersonNullAccountEventsParams{
+			AccountID:   accountID.String(),
+			WindowStart: start,
+			Since:       since,
+		})
+	})
+}
+
+// repointIntoOpenWindow runs one repoint of account-less events in a
+// transaction, with the start of accountID's open billing window at or after
+// windowStart.
+func (s *pgxStore) repointIntoOpenWindow(ctx context.Context, accountID uuid.UUID, windowStart time.Time, repoint func(*db.Queries, time.Time) (int64, error)) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -4364,11 +4403,7 @@ func (s *pgxStore) RepointOrgNullAccountEvents(ctx context.Context, orgID, accou
 		targetStart = nextStart.UTC()
 	}
 
-	rows, err := qtx.RepointOrgNullAccountEvents(ctx, db.RepointOrgNullAccountEventsParams{
-		AccountID:   accountID.String(),
-		WindowStart: targetStart,
-		OrgID:       orgID.String(),
-	})
+	rows, err := repoint(qtx, targetStart)
 	if err != nil {
 		return 0, err
 	}

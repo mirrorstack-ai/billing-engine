@@ -30,7 +30,7 @@ func TestHandler_BatchErrorsReturnRetryableError(t *testing.T) {
 	idle := &fakeIdle{idle: map[string]bool{}}
 	svc := newSvc(newFakeStore())
 
-	h := handler(svc, lister, querier, idle)
+	h := handler(svc, lister, querier, idle, history(newFakeStore()))
 	err := h(context.Background(), events.CloudWatchEvent{Time: at})
 	if err == nil {
 		t.Fatal("handler returned nil error, want a retryable error when a GetMetricData batch failed")
@@ -54,7 +54,7 @@ func TestHandler_NoBatchErrorsReturnsNil(t *testing.T) {
 	idle := &fakeIdle{idle: map[string]bool{}}
 	svc := newSvc(newFakeStore())
 
-	h := handler(svc, lister, querier, idle)
+	h := handler(svc, lister, querier, idle, history(newFakeStore()))
 	if err := h(context.Background(), events.CloudWatchEvent{Time: at}); err != nil {
 		t.Fatalf("handler returned error %v, want nil for a clean run", err)
 	}
@@ -69,7 +69,7 @@ func TestHandler_EnumerationFailureStillReturnsError(t *testing.T) {
 	idle := &fakeIdle{}
 	svc := newSvc(newFakeStore())
 
-	h := handler(svc, lister, querier, idle)
+	h := handler(svc, lister, querier, idle, history(newFakeStore()))
 	if err := h(context.Background(), events.CloudWatchEvent{Time: at}); err == nil {
 		t.Fatal("handler returned nil error, want an error when ListSSRFunctions fails")
 	}
