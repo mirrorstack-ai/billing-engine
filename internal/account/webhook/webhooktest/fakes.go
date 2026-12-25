@@ -9,8 +9,10 @@ package webhooktest
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
+	"time"
 
 	stripego "github.com/stripe/stripe-go/v85"
 
@@ -40,7 +42,9 @@ func (f *FakeVerifier) Verify(_ []byte, _ string) (stripego.Event, error) {
 // true, the Processed map initialized, no errors.
 type FakeStore struct {
 	// Recording
-	Processed          map[string]bool                     // event IDs seen by MarkEventProcessed
+	Processed          map[string]bool                     // event IDs that have a mark (in work or done)
+	InWorkSince        map[string]time.Time                // the marked events whose work is not finished
+	Now                func() time.Time                    // the store's clock; nil = time.Now
 	DefaultsSet        []string                            // "customerID=defaultPM" pairs from SetDefaultPaymentMethod
 	Inserts            []webhook.InsertPaymentMethodParams // params from InsertPaymentMethod
 	SoftDeletes        []string                            // stripe_payment_method_id values from SoftDeletePaymentMethod
@@ -70,7 +74,8 @@ type FakeStore struct {
 	ActivatedNew        bool // returned by StampAccountActivated (firstBind)
 
 	// Error injection
-	ErrMark         error // from MarkEventProcessed
+	ErrMark         error // from MarkEventInWork
+	ErrDone         error // from MarkEventDone
 	ErrUnmark       error // from UnmarkEventProcessed
 	ErrTouch        error // from TouchAccountByStripeCustomer
 	ErrSetDefault   error // from SetDefaultPaymentMethod
@@ -109,18 +114,38 @@ func NewFakeStore() *FakeStore {
 	}
 }
 
-func (s *FakeStore) MarkEventProcessed(_ context.Context, eventID, _ string) (bool, error) {
+// MarkEventInWork keeps the rules of the SQL statement of the same name.
+func (s *FakeStore) MarkEventInWork(_ context.Context, eventID, _ string) (webhook.EventState, error) {
 	if s.ErrMark != nil {
-		return false, s.ErrMark
+		return 0, s.ErrMark
 	}
-	if s.Processed == nil {
-		s.Processed = map[string]bool{}
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
 	}
 	if s.Processed[eventID] {
-		return false, nil
+		since, inWork := s.InWorkSince[eventID]
+		if !inWork {
+			return webhook.EventDone, nil
+		}
+		if now().Sub(since) <= webhook.EventTakeoverAfter {
+			return webhook.EventInWork, nil
+		}
+	}
+	if s.InWorkSince == nil {
+		s.InWorkSince = map[string]time.Time{}
 	}
 	s.Processed[eventID] = true
-	return true, nil
+	s.InWorkSince[eventID] = now()
+	return webhook.EventClaimed, nil
+}
+
+func (s *FakeStore) MarkEventDone(_ context.Context, eventID string) error {
+	if s.ErrDone != nil {
+		return s.ErrDone
+	}
+	delete(s.InWorkSince, eventID)
+	return nil
 }
 
 func (s *FakeStore) UnmarkEventProcessed(_ context.Context, eventID string) error {
@@ -128,6 +153,7 @@ func (s *FakeStore) UnmarkEventProcessed(_ context.Context, eventID string) erro
 		return s.ErrUnmark
 	}
 	delete(s.Processed, eventID)
+	delete(s.InWorkSince, eventID)
 	return nil
 }
 
@@ -257,11 +283,15 @@ func (s *FakeStore) FlagPaymentMethodFraud(_ context.Context, stripeCustomerID, 
 // webhook.DefaultPMSetter. Refs maps a charge id to the card ref it resolves
 // to; Err forces a retrieve failure. A charge id absent from Refs resolves to
 // the zero ChargeCardRef (empty pm+fingerprint — the non-card / drift path).
+// CustomerDefaults maps a customer id to its default card at Stripe.
 type FakeChargeRetriever struct {
 	Refs          map[string]billingstripe.ChargeCardRef
 	Err           error
 	DefaultsSet   []string
 	ErrSetDefault error
+
+	CustomerDefaults map[string]string
+	ErrGetCustomer   error
 }
 
 func (f *FakeChargeRetriever) RetrieveCharge(_ context.Context, chargeID string) (billingstripe.ChargeCardRef, error) {
@@ -269,6 +299,27 @@ func (f *FakeChargeRetriever) RetrieveCharge(_ context.Context, chargeID string)
 		return billingstripe.ChargeCardRef{}, f.Err
 	}
 	return f.Refs[chargeID], nil
+}
+
+// GetCustomer answers as Stripe does for a Customer read, where the default card
+// is a plain id (docs.stripe.com/api/customers/object).
+func (f *FakeChargeRetriever) GetCustomer(_ context.Context, customerID string) (*stripego.Customer, error) {
+	if f.ErrGetCustomer != nil {
+		return nil, f.ErrGetCustomer
+	}
+	var defaultPM any
+	if id := f.CustomerDefaults[customerID]; id != "" {
+		defaultPM = id
+	}
+	raw, err := json.Marshal(map[string]any{
+		"id": customerID, "object": "customer",
+		"invoice_settings": map[string]any{"default_payment_method": defaultPM},
+	})
+	if err != nil {
+		return nil, err
+	}
+	customer := &stripego.Customer{}
+	return customer, json.Unmarshal(raw, customer)
 }
 
 func (f *FakeChargeRetriever) SetDefaultPaymentMethod(_ context.Context, customerID, paymentMethodID string) error {

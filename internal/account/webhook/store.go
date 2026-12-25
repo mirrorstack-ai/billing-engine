@@ -30,23 +30,38 @@ type pgxStore struct {
 	q    *db.Queries
 }
 
-// MarkEventProcessed inserts the event_id into webhook_events_processed
-// with ON CONFLICT DO NOTHING. Returns (firstTime, error):
-//   - firstTime=true  → row was inserted; caller should run side effects.
-//   - firstTime=false → row already existed; caller should short-circuit.
-//
-// The check is done via RowsAffected rather than a SELECT-then-INSERT
-// race: one round-trip, race-free by virtue of Postgres's atomic
-// INSERT semantics.
-func (s *pgxStore) MarkEventProcessed(ctx context.Context, eventID, eventType string) (bool, error) {
-	rows, err := s.q.MarkEventProcessed(ctx, db.MarkEventProcessedParams{
-		EventID:   eventID,
-		EventType: eventType,
+// MarkEventInWork takes the event for this delivery (see the Store interface).
+// The take is one statement; only when it gets nothing is the row read, to tell
+// a finished event from one that another delivery holds. A row that is gone by
+// then (a 5xx compensation ran in between) counts as held: the retry takes it.
+func (s *pgxStore) MarkEventInWork(ctx context.Context, eventID, eventType string) (EventState, error) {
+	rows, err := s.q.MarkEventInWork(ctx, db.MarkEventInWorkParams{
+		EventID:         eventID,
+		EventType:       eventType,
+		TakeoverSeconds: EventTakeoverAfter.Seconds(),
 	})
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return rows == 1, nil
+	if rows > 0 {
+		return EventClaimed, nil
+	}
+	done, err := s.q.EventIsDone(ctx, eventID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EventInWork, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if done {
+		return EventDone, nil
+	}
+	return EventInWork, nil
+}
+
+// MarkEventDone records that the work of the event is finished.
+func (s *pgxStore) MarkEventDone(ctx context.Context, eventID string) error {
+	return s.q.MarkEventDone(ctx, eventID)
 }
 
 // UnmarkEventProcessed deletes the idempotency row so a 5xx-failed event is

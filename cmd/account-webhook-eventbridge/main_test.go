@@ -57,6 +57,19 @@ func TestEventBridgeHandler_WellFormedEvent_Dispatches(t *testing.T) {
 	require.True(t, store.Processed["evt_ok_1"], "a well-formed EventBridge event must reach dispatch")
 }
 
+// The live key's router gets an event of test mode: answered, not retried, and
+// nothing stored. customerCreatedDetail leaves livemode false, as Stripe does
+// for a test-mode event.
+func TestEventBridgeHandler_TestEventWithLiveKey_ReturnsNilAndStoresNothing(t *testing.T) {
+	store := webhooktest.NewFakeStore()
+	handler := eventBridgeHandler(makeRouter(t, store, nil).WithExpectedLivemode(true))
+
+	err := handler(context.Background(), events.EventBridgeEvent{Detail: customerCreatedDetail(t, "evt_mode", "cus_x")})
+
+	require.NoError(t, err)
+	require.Empty(t, store.Processed)
+}
+
 func TestEventBridgeHandler_MalformedDetail_ReturnsNilNoRetry(t *testing.T) {
 	store := webhooktest.NewFakeStore()
 	router := makeRouter(t, store, nil)
