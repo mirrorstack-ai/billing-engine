@@ -23,6 +23,7 @@ FROM (
       AND removed_at IS NULL
 ) ranked
 WHERE installed_at = $3::timestamptz
+  AND grace_resolved = false
   AND rn > $4::int
 ORDER BY installed_at, id
 `
@@ -72,6 +73,7 @@ FROM (
       AND removed_at IS NULL
 ) ranked
 WHERE installed_at = $3::timestamptz
+  AND grace_resolved = false
   AND charge_attempted_at IS NULL
   AND rn > $4::int
 ORDER BY installed_at, id
@@ -261,6 +263,7 @@ JOIN (
       ON m.ord = p.ord
 ) allowance ON allowance.plan = app.plan
 WHERE ranked.rn > allowance.modules_included
+  AND ranked.grace_resolved = false
   AND ranked.grace_expires_at > $4::timestamptz
   AND ranked.installed_at <> app.created_at
 GROUP BY ranked.app_id, app.name
