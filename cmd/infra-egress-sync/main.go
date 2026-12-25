@@ -356,6 +356,7 @@ func syncEgress(ctx context.Context, svc *usage.Service, cf cloudflare.Analytics
 			return res
 		}
 	}
+	catchup.ReachedEnd(ctx, history, egressSync)
 	return res
 }
 
@@ -375,7 +376,7 @@ func activeWindows(ctx context.Context, cf cloudflare.AnalyticsQuerier, windows 
 	return active
 }
 
-// egressSync names this sync's waits (catchup.History).
+// egressSync names this sync's wait (catchup.History).
 const egressSync = "egress"
 
 // catchUp records the hours of a gap, oldest first. An hour with a failure is
@@ -384,9 +385,11 @@ const egressSync = "egress"
 //   - a query to the source failed: the run stops there, however long that
 //     lasts, so that the next run begins with the same hour;
 //   - the source answered and a row could not be stored: the run stops there
-//     too, until catchup.MaxWait after the first such stop. Then it logs the
-//     missing part, goes on, and does not wait again in this run. The newest
-//     hour of before the gap is passed at once (catchup.PassFailedPart).
+//     too, until catchup.MaxWait after the sync began to wait. Then it logs
+//     the missing part, goes on, and does not wait again in this run. The
+//     newest hour of before the gap is passed at once (catchup.PassFailedPart).
+//
+// A run that gets to the last hour ends the wait.
 //
 // A run with an unfinished hour ends with an error.
 func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQuerier, history catchup.History, at, newest time.Time, windows []hourWindow, res *syncResult) {
@@ -428,7 +431,7 @@ func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQue
 			return
 		}
 		if !waited {
-			pass, over, err := catchup.PassFailedPart(ctx, history, egressSync, w.start, at, onTime && w.start.Equal(newest))
+			pass, over, err := catchup.PassFailedPart(ctx, history, egressSync, at, onTime && w.start.Equal(newest))
 			if !pass {
 				slog.ErrorContext(ctx, "egress catch-up stops at an unfinished hour",
 					"window_start", w.start, "error", errors.Join(hourErr, err))
@@ -439,6 +442,7 @@ func catchUp(ctx context.Context, svc *usage.Service, cf cloudflare.AnalyticsQue
 		slog.ErrorContext(ctx, "egress usage MISSING: going on past an unfinished hour",
 			"window_start", w.start, "window_end", w.end, "error", hourErr)
 	}
+	catchup.ReachedEnd(ctx, history, egressSync)
 }
 
 // syncHour records one hour: the byte rows, then the request rows. It returns

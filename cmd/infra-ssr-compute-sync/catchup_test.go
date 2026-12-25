@@ -35,18 +35,22 @@ func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time
 	return newest, h.err
 }
 
-func (h storeHistory) WaitStart(_ context.Context, sync string, hour time.Time) (time.Time, error) {
-	return h.store.waits[sync+" "+hour.UTC().Format(time.RFC3339)], h.err
+func (h storeHistory) WaitStart(_ context.Context, sync string) (time.Time, error) {
+	return h.store.waits[sync], h.err
 }
 
-func (h storeHistory) StartWait(_ context.Context, sync string, hour, at time.Time) error {
-	key := sync + " " + hour.UTC().Format(time.RFC3339)
+func (h storeHistory) StartWait(_ context.Context, sync string, at time.Time) error {
 	if h.store.waits == nil {
 		h.store.waits = map[string]time.Time{}
 	}
-	if h.store.waits[key].IsZero() {
-		h.store.waits[key] = at
+	if h.store.waits[sync].IsZero() {
+		h.store.waits[sync] = at
 	}
+	return h.err
+}
+
+func (h storeHistory) EndWait(_ context.Context, sync string) error {
+	delete(h.store.waits, sync)
 	return h.err
 }
 
@@ -121,11 +125,11 @@ var base = time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
 func hour(n int) time.Time { return base.Add(time.Duration(n) * time.Hour) }
 
 // runAt is one scheduled run, 17 minutes after the top of hour n.
-func runAt(store *fakeStore, q *hourlyQuerier, n int) ssrSyncResult {
+func runAt(store *fakeStore, q metricsQuerier, n int) ssrSyncResult {
 	return runWith(store, q, n, fnA, fnB)
 }
 
-func runWith(store *fakeStore, q *hourlyQuerier, n int, fns ...awslambdainv.SSRFunction) ssrSyncResult {
+func runWith(store *fakeStore, q metricsQuerier, n int, fns ...awslambdainv.SSRFunction) ssrSyncResult {
 	store.now = hour(n).Add(17 * time.Minute)
 	lister := &fakeLister{fns: fns}
 	return syncSSR(context.Background(), newSvc(store), lister, q, &storeBackedIdle{store: store}, history(store), store.now)
@@ -379,4 +383,97 @@ func TestCatchUp_TheOnlyPartOfAnHourIsWaitedForADayToo(t *testing.T) {
 		assert.True(t, stored(store, fnA, n), "hour %d", n)
 	}
 	assert.False(t, stored(store, fnA, 4))
+}
+
+// failingEveryHour answers PartialData for fn in every hour of [first, last].
+func failingEveryHour(fn awslambdainv.SSRFunction, first, last int) map[time.Time]string {
+	partial := map[time.Time]string{}
+	for n := first; n <= last; n++ {
+		partial[hour(n)] = fn.FunctionName
+	}
+	return partial
+}
+
+func TestCatchUp_ADayAfterALongGapTheOtherFunctionIsUpToDate(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.partial = failingEveryHour(fnA, -3, 200)
+
+	// 160 hours off: the hour the run first stops at is more than 7 days old
+	// before the day is over.
+	for n := 160; n < 184; n++ {
+		require.True(t, runAt(store, q, n).Failed)
+		require.False(t, stored(store, fnB, n-1), "the run at %d waits", n)
+	}
+	require.True(t, runAt(store, q, 184).Failed)
+
+	assert.True(t, stored(store, fnB, 183))
+}
+
+// cutQuerier answers left calls and then none: the run's time is up.
+type cutQuerier struct {
+	*hourlyQuerier
+	left int
+}
+
+func (c *cutQuerier) GetMetricData(ctx context.Context, queries []cwtypes.MetricDataQuery, start, end time.Time) ([]cwtypes.MetricDataResult, error) {
+	if c.left--; c.left < 0 {
+		return nil, context.DeadlineExceeded
+	}
+	return c.hourlyQuerier.GetMetricData(ctx, queries, start, end)
+}
+
+func TestCatchUp_ARunCutOffAfterTheDayDoesNotStartANewDay(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.partial = failingEveryHour(fnA, -3, 60)
+	cutRun := func(n int) { runAt(store, &cutQuerier{hourlyQuerier: q, left: 15}, n) }
+
+	for n := 10; n <= 34; n++ {
+		cutRun(n)
+	}
+	require.False(t, stored(store, fnB, 33), "the run a day later is cut off in the middle")
+	for n := 35; n <= 46; n++ {
+		cutRun(n)
+	}
+
+	assert.True(t, stored(store, fnB, 45))
+}
+
+// A run that gets to the end forgets the wait: the next outage has a day of its
+// own. failed is the hour the first outage fails at.
+func TestCatchUp_AFinishedRunForgetsTheWait(t *testing.T) {
+	for name, failed := range map[string]int{"a catch-up run": 4, "a normal run": 8} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore()
+			q := &hourlyQuerier{}
+			require.False(t, runAt(store, q, 0).Failed)
+			q.partial = map[time.Time]string{hour(failed): fnA.FunctionName}
+			require.True(t, runAt(store, q, 10).Failed)
+			q.partial = nil
+			require.False(t, runAt(store, q, 11).Failed)
+
+			q.partial = map[time.Time]string{hour(40): fnA.FunctionName}
+			require.True(t, runAt(store, q, 50).Failed)
+
+			assert.False(t, stored(store, fnB, 41), "the run stays at the hour")
+		})
+	}
+}
+
+// A normal run the source does not answer has not got to the end.
+func TestCatchUp_ANormalRunWithoutAnAnswerKeepsTheWait(t *testing.T) {
+	store := newFakeStore()
+	q := &hourlyQuerier{}
+	require.False(t, runAt(store, q, 0).Failed)
+	q.partial = map[time.Time]string{hour(8): fnA.FunctionName}
+	require.True(t, runAt(store, q, 10).Failed)
+	q.failures = map[time.Time]int{hour(8): 1}
+	require.Equal(t, 1, runAt(store, q, 11).BatchErrors, "a normal run")
+
+	require.True(t, runAt(store, q, 15).Failed)
+
+	assert.False(t, stored(store, fnB, 9), "the run stays at the hour")
 }

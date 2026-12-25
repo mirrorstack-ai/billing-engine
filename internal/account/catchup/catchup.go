@@ -1,15 +1,16 @@
 // Package catchup says which closed hours an infra sync reads after it has
-// missed some, and how long it waits at an hour it cannot finish.
+// missed some, and how long it waits for a part it cannot store.
 //
 // How far a sync got is what it has stored in ms_billing.usage_events. The one
-// thing kept besides is when a run first stopped at an hour for a failed part:
-// one row per such hour in ms_billing.webhook_events_processed, the schema's
-// ledger of things seen once.
+// thing kept besides is since when the sync waits for a failed part: at most one
+// row per sync in ms_billing.webhook_events_processed, the schema's ledger of
+// things seen once. A run that gets to the end removes it.
 package catchup
 
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,8 +22,9 @@ import (
 const (
 	// MaxBack is the oldest hour a run goes back to.
 	MaxBack = 7 * 24 * time.Hour
-	// MaxWait is how long a run stays at an hour of which a part cannot be
-	// stored. A source that does not answer is waited for without this limit.
+	// MaxWait is how long a sync waits for parts that cannot be stored, counted
+	// from its first stop until a run gets to the end again. A source that does
+	// not answer is waited for without this limit.
 	MaxWait = 24 * time.Hour
 	// Tries is how often a run tries an hour before it gives up on it.
 	Tries = 3
@@ -55,21 +57,30 @@ func StoredOnTime(hour, first time.Time) bool {
 // PassFailedPart decides whether a catch-up run of sync goes on past an hour at
 // which the source answered but a part could not be stored. old says that rows
 // of the hour were stored on time, before the gap: the run goes on at once.
-// At any other hour it stays until MaxWait after the first run that stopped
-// there. waited says that this time is over.
-func PassFailedPart(ctx context.Context, h History, sync string, hour, at time.Time, old bool) (pass, waited bool, err error) {
-	since, err := h.WaitStart(ctx, sync, hour)
+// At any other hour it stays until MaxWait after the sync began to wait, at
+// this hour or an earlier one. waited says that this time is over.
+func PassFailedPart(ctx context.Context, h History, sync string, at time.Time, old bool) (pass, waited bool, err error) {
+	since, err := h.WaitStart(ctx, sync)
 	switch {
 	case err != nil:
 		return false, false, err
 	case since.IsZero() && old:
 		return true, false, nil
 	case since.IsZero():
-		return false, false, h.StartWait(ctx, sync, hour, at)
+		return false, false, h.StartWait(ctx, sync, at)
 	}
-	// A run already waits here, so the rows of the hour may be its own.
+	// The sync already waits, so the rows of the hour may be its own.
 	over := at.Sub(since) >= MaxWait
 	return over, over, nil
+}
+
+// ReachedEnd forgets the wait of sync: a run got to the end of its hours, so
+// the next stop begins a new wait. A failure here is only logged; the next run
+// that gets to the end tries again.
+func ReachedEnd(ctx context.Context, h History, sync string) {
+	if err := h.EndWait(ctx, sync); err != nil {
+		slog.ErrorContext(ctx, "infra sync could not end its wait", "sync", sync, "error", err)
+	}
 }
 
 // Refused reports whether the database refuses a row for good: the organization
@@ -95,12 +106,13 @@ type History interface {
 	// FirstStored returns when something of hour was first stored, zero if
 	// nothing of it is.
 	FirstStored(ctx context.Context, metrics []string, hour time.Time) (time.Time, error)
-	// WaitStart returns when a run first stopped at hour for a failed part,
-	// zero if none did.
-	WaitStart(ctx context.Context, sync string, hour time.Time) (time.Time, error)
-	// StartWait records that a run stopped at hour at the time at. An earlier
-	// record stays.
-	StartWait(ctx context.Context, sync string, hour, at time.Time) error
+	// WaitStart returns since when sync waits for a failed part, zero if it
+	// does not.
+	WaitStart(ctx context.Context, sync string) (time.Time, error)
+	// StartWait records that sync waits since at. An earlier record stays.
+	StartWait(ctx context.Context, sync string, at time.Time) error
+	// EndWait removes the record.
+	EndWait(ctx context.Context, sync string) error
 }
 
 // PgHistory reads History from the billing database.
@@ -123,9 +135,11 @@ FROM ms_billing.webhook_events_processed WHERE event_id = $1`
 const startWaitSQL = `INSERT INTO ms_billing.webhook_events_processed (event_id, event_type, processed_at)
 VALUES ($1, 'infra_sync.wait', $2) ON CONFLICT (event_id) DO NOTHING`
 
+const endWaitSQL = `DELETE FROM ms_billing.webhook_events_processed WHERE event_id = $1`
+
 // waitID cannot meet a webhook's id: those are the provider's own.
-func waitID(sync string, hour time.Time) string {
-	return "infra-sync-wait:" + sync + ":" + hour.UTC().Format(time.RFC3339)
+func waitID(sync string) string {
+	return "infra-sync-wait:" + sync
 }
 
 // NewestHour implements History.
@@ -139,13 +153,19 @@ func (h PgHistory) FirstStored(ctx context.Context, metrics []string, hour time.
 }
 
 // WaitStart implements History.
-func (h PgHistory) WaitStart(ctx context.Context, sync string, hour time.Time) (time.Time, error) {
-	return h.instant(ctx, waitStartSQL, waitID(sync, hour))
+func (h PgHistory) WaitStart(ctx context.Context, sync string) (time.Time, error) {
+	return h.instant(ctx, waitStartSQL, waitID(sync))
 }
 
 // StartWait implements History.
-func (h PgHistory) StartWait(ctx context.Context, sync string, hour, at time.Time) error {
-	_, err := h.pool.Exec(ctx, startWaitSQL, waitID(sync, hour), at.UTC())
+func (h PgHistory) StartWait(ctx context.Context, sync string, at time.Time) error {
+	_, err := h.pool.Exec(ctx, startWaitSQL, waitID(sync), at.UTC())
+	return err
+}
+
+// EndWait implements History.
+func (h PgHistory) EndWait(ctx context.Context, sync string) error {
+	_, err := h.pool.Exec(ctx, endWaitSQL, waitID(sync))
 	return err
 }
 

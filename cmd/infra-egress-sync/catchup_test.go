@@ -35,18 +35,22 @@ func (h storeHistory) NewestHour(_ context.Context, metrics []string) (time.Time
 	return newest, h.err
 }
 
-func (h storeHistory) WaitStart(_ context.Context, sync string, hour time.Time) (time.Time, error) {
-	return h.store.waits[sync+" "+hour.UTC().Format(time.RFC3339)], h.err
+func (h storeHistory) WaitStart(_ context.Context, sync string) (time.Time, error) {
+	return h.store.waits[sync], h.err
 }
 
-func (h storeHistory) StartWait(_ context.Context, sync string, hour, at time.Time) error {
-	key := sync + " " + hour.UTC().Format(time.RFC3339)
+func (h storeHistory) StartWait(_ context.Context, sync string, at time.Time) error {
 	if h.store.waits == nil {
 		h.store.waits = map[string]time.Time{}
 	}
-	if h.store.waits[key].IsZero() {
-		h.store.waits[key] = at
+	if h.store.waits[sync].IsZero() {
+		h.store.waits[sync] = at
 	}
+	return h.err
+}
+
+func (h storeHistory) EndWait(_ context.Context, sync string) error {
+	delete(h.store.waits, sync)
 	return h.err
 }
 
@@ -88,7 +92,7 @@ func trafficFrom(first, last int) *fakeCF {
 }
 
 // runAt is one scheduled run, 7 minutes after the top of hour n.
-func runAt(store *fakeStore, cf *fakeCF, n int) syncResult {
+func runAt(store *fakeStore, cf cloudflare.AnalyticsQuerier, n int) syncResult {
 	store.now = hour(n).Add(7 * time.Minute)
 	return syncEgress(context.Background(), newSvc(store), cf, history(store), store.now)
 }
@@ -461,4 +465,80 @@ func TestCatchUp_TheOnlyPartOfAnHourIsWaitedForADayToo(t *testing.T) {
 		assert.True(t, stored(store, appB, n), "hour %d", n)
 	}
 	assert.False(t, stored(store, appA, 4))
+}
+
+func TestCatchUp_ADayAfterALongGapTheOtherAppIsUpToDate(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 200)
+	require.False(t, runAt(store, cf, 0).Failed)
+	alwaysFails(store, errors.New("insert refused"))
+
+	// 160 hours off: the hour the run first stops at is more than 7 days old
+	// before the day is over.
+	for n := 160; n < 184; n++ {
+		require.True(t, runAt(store, cf, n).Failed)
+		require.False(t, stored(store, appB, n-1), "the run at %d waits", n)
+	}
+	require.True(t, runAt(store, cf, 184).Failed)
+
+	assert.True(t, stored(store, appB, 183))
+}
+
+// cutCF answers left queries and then none: the run's time is up.
+type cutCF struct {
+	*fakeCF
+	left int
+}
+
+func (c *cutCF) QueryEgressWindow(ctx context.Context, dataset string, start, end time.Time) ([]cloudflare.EgressRow, error) {
+	if c.left--; c.left < 0 {
+		return nil, context.DeadlineExceeded
+	}
+	return c.fakeCF.QueryEgressWindow(ctx, dataset, start, end)
+}
+
+func (c *cutCF) QueryRequestWindow(ctx context.Context, dataset string, start, end time.Time) ([]cloudflare.RequestRow, error) {
+	if c.left--; c.left < 0 {
+		return nil, context.DeadlineExceeded
+	}
+	return c.fakeCF.QueryRequestWindow(ctx, dataset, start, end)
+}
+
+func TestCatchUp_ARunCutOffAfterTheDayDoesNotStartANewDay(t *testing.T) {
+	store := newFakeStore()
+	cf := trafficFrom(-3, 60)
+	require.False(t, runAt(store, cf, 0).Failed)
+	alwaysFails(store, errors.New("insert refused"))
+	cutRun := func(n int) { runAt(store, &cutCF{fakeCF: cf, left: 30}, n) }
+
+	for n := 10; n <= 34; n++ {
+		cutRun(n)
+	}
+	require.False(t, stored(store, appB, 33), "the run a day later is cut off in the middle")
+	for n := 35; n <= 46; n++ {
+		cutRun(n)
+	}
+
+	assert.True(t, stored(store, appB, 45))
+}
+
+// A run that gets to the end forgets the wait: the next outage has a day of its
+// own. failed is the hour the first outage fails at.
+func TestCatchUp_AFinishedRunForgetsTheWait(t *testing.T) {
+	for name, failed := range map[string]int{"a catch-up run": 4, "a normal run": 8} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore()
+			cf := trafficFrom(-3, 50)
+			require.False(t, runAt(store, cf, 0).Failed)
+			failHour(store, appA, failed)
+			require.True(t, runAt(store, cf, 10).Failed)
+			store.insertErr = nil
+			require.False(t, runAt(store, cf, 11).Failed)
+
+			failHour(store, appA, 40)
+			require.True(t, runAt(store, cf, 50).Failed)
+
+			assert.False(t, stored(store, appB, 41), "the run stays at the hour")
+		})
+	}
 }

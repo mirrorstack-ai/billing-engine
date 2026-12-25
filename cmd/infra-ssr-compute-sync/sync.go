@@ -167,10 +167,14 @@ func syncSSR(ctx context.Context, svc *usage.Service, lister lambdaLister, queri
 	}
 
 	sweep(ctx, svc, querier, eligible, windows, &res)
+	// The run got to the end only if the source answered all of it.
+	if res.BatchErrors == 0 {
+		catchup.ReachedEnd(ctx, history, ssrSync)
+	}
 	return res
 }
 
-// ssrSync names this sync's waits (catchup.History).
+// ssrSync names this sync's wait (catchup.History).
 const ssrSync = "ssr-compute"
 
 // catchUp records the hours of a gap, oldest first. An hour with a failure is
@@ -179,10 +183,12 @@ const ssrSync = "ssr-compute"
 //   - a GetMetricData call failed: the run stops there, however long that
 //     lasts, so that the next run begins with the same hour;
 //   - CloudWatch answered and a function was not Complete or a row could not be
-//     stored: the run stops there too, until catchup.MaxWait after the first
-//     such stop. Then it logs the missing part, goes on, and does not wait
+//     stored: the run stops there too, until catchup.MaxWait after the sync
+//     began to wait. Then it logs the missing part, goes on, and does not wait
 //     again in this run. The newest hour of before the gap is passed at once
 //     (catchup.PassFailedPart).
+//
+// A run that gets to the last hour ends the wait.
 //
 // A run with an unfinished hour ends with an error.
 func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fns []awslambdainv.SSRFunction, history catchup.History, at, newest time.Time, windows []hourWindow, res *ssrSyncResult) {
@@ -223,7 +229,7 @@ func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fn
 			return
 		}
 		if !waited {
-			pass, over, err := catchup.PassFailedPart(ctx, history, ssrSync, w.start, at, onTime && w.start.Equal(newest))
+			pass, over, err := catchup.PassFailedPart(ctx, history, ssrSync, at, onTime && w.start.Equal(newest))
 			if !pass {
 				slog.ErrorContext(ctx, "ssr-compute-sync: catch-up stops at an unfinished hour",
 					"window_start", w.start, "error", errors.Join(res.Err, err))
@@ -234,6 +240,7 @@ func catchUp(ctx context.Context, svc *usage.Service, querier metricsQuerier, fn
 		slog.ErrorContext(ctx, "ssr-compute-sync: usage MISSING: going on past an unfinished hour",
 			"window_start", w.start, "window_end", w.end)
 	}
+	catchup.ReachedEnd(ctx, history, ssrSync)
 }
 
 // sweep reads windows for fns in batches and records what is Complete.
