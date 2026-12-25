@@ -830,6 +830,64 @@ func (q *Queries) RollupTimeWeightedKind(ctx context.Context, arg RollupTimeWeig
 	return items, nil
 }
 
+const storedLinePrices = `-- name: StoredLinePrices :many
+SELECT ua.app_id, ua.module_id, ua.metric, ua.model, ua.module_version, ua.kind,
+       ua.dev_served, ua.unit_price_micros
+FROM ms_billing.usage_aggregates ua
+JOIN ms_billing.billing_periods bp ON bp.id = ua.period_id
+WHERE ua.account_id = $1::uuid
+  AND bp.period_start = $2::timestamptz
+  AND (to_jsonb(ua) ->> 'set_aside') IS DISTINCT FROM 'true'
+`
+
+type StoredLinePricesParams struct {
+	AccountID   string    `json:"account_id"`
+	PeriodStart time.Time `json:"period_start"`
+}
+
+type StoredLinePricesRow struct {
+	AppID           string              `json:"app_id"`
+	ModuleID        string              `json:"module_id"`
+	Metric          string              `json:"metric"`
+	Model           string              `json:"model"`
+	ModuleVersion   string              `json:"module_version"`
+	Kind            MsBillingMetricKind `json:"kind"`
+	DevServed       bool                `json:"dev_served"`
+	UnitPriceMicros int64               `json:"unit_price_micros"`
+}
+
+// StoredLinePrices returns the unit price of each stored line of one period
+// (billing-engine#219). A line that migration 099 marks set_aside has no real
+// price yet and is left out; to_jsonb reads the mark without requiring the column.
+func (q *Queries) StoredLinePrices(ctx context.Context, arg StoredLinePricesParams) ([]StoredLinePricesRow, error) {
+	rows, err := q.db.Query(ctx, storedLinePrices, arg.AccountID, arg.PeriodStart)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StoredLinePricesRow{}
+	for rows.Next() {
+		var i StoredLinePricesRow
+		if err := rows.Scan(
+			&i.AppID,
+			&i.ModuleID,
+			&i.Metric,
+			&i.Model,
+			&i.ModuleVersion,
+			&i.Kind,
+			&i.DevServed,
+			&i.UnitPriceMicros,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertDeveloperSettlement = `-- name: UpsertDeveloperSettlement :exec
 INSERT INTO ms_billing.developer_settlements (
     period_id, account_id, module_id, developer_id,

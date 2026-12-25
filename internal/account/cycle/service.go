@@ -549,7 +549,7 @@ func (s *Service) RollupPeriod(ctx context.Context, accountID uuid.UUID, periodS
 		// metric_model_prices, with the catalog row as fallback; every other
 		// metric carries model="" → resolved straight from the catalog
 		// (migration 018).
-		priceMicros, priced, err := s.store.MetricPriceMicros(ctx, raw.ModuleID, raw.Metric, raw.Model, raw.ModuleVersion)
+		priceMicros, priced, err := s.linePrice(ctx, !s.nowFn().Before(periodEnd), raw)
 		if err != nil {
 			if errors.Is(err, ErrTaskGPUModelPrice) {
 				return nil, billing.Internal("infra.task.gpu.hours requires an admitted model with a positive active exact price; refusing every fallback for model "+raw.Model, err)

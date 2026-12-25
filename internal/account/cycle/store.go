@@ -1212,6 +1212,9 @@ type RawAggregate struct {
 	// GROUPING key, not a price key, which is why one module can appear twice
 	// in this slice for one metric in one period.
 	DevServed bool
+	// StoredPriceMicros is the unit price this period already has stored for
+	// the line, nil for a new or set-aside one.
+	StoredPriceMicros *int64
 }
 
 // ModuleIncome pairs a module with its period income (Σ charged_micros).
@@ -1356,6 +1359,13 @@ func (s *pgxStore) RawAggregates(ctx context.Context, accountID uuid.UUID, perio
 			return nil, err
 		}
 	}
+	stored, err := qtx.StoredLinePrices(ctx, db.StoredLinePricesParams{
+		AccountID: accountID.String(), PeriodStart: periodStart,
+	})
+	if err != nil {
+		return nil, err
+	}
+	keepStoredPrices(out, stored)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
