@@ -19,6 +19,10 @@ import (
 // plan_modules.sql over one account with four apps on three plans. All apps are
 // past their creation grace; three of them got more modules on 19 June, which
 // are still inside their own grace on 20 June. A second account must not show.
+//
+// Every app was created with one module more than listed, uninstalled since, and
+// no query may count it. A module the grace check has settled is never picked
+// for a charge again.
 func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 	pool := testutil.NewTestDB(t)
 	ctx := context.Background()
@@ -38,12 +42,18 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 			VALUES ($1, $2, $3, $4, $5, $6, $6)`,
 			app, acct.String(), coCreated+added, coCreated, createdAt, string(plan))
 		require.NoError(t, err)
-		for at, count := range map[time.Time]int32{createdAt: coCreated, later: added} {
+		install := func(at time.Time, count int32) {
+			t.Helper()
 			require.NoError(t, q.InsertModuleOverageTimers(ctx, db.InsertModuleOverageTimersParams{
 				AccountID: acct.String(), AppID: app,
 				InstalledAt: at, GraceExpiresAt: usage.GraceExpiry(at), Count: count,
 			}))
 		}
+		install(createdAt, coCreated+1)
+		require.NoError(t, q.SoftRemoveNewestModuleTimers(ctx, db.SoftRemoveNewestModuleTimersParams{
+			AppID: app, RemovedAt: later, LimitCount: 1,
+		}))
+		install(later, added)
 		return app
 	}
 	day := func(d int) time.Time { return time.Date(2026, 6, d, 0, 0, 0, 0, time.UTC) }
@@ -54,6 +64,17 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 	free := seed(acct, usage.PlanFree, day(3), 3, 2)
 	freeFull := seed(acct, usage.PlanFree, day(4), 5, 0)
 	seed(appSeedAccount(t, pool), usage.PlanFree, day(1), 6, 0)
+
+	// afterGraceCheck reads as if every module were settled, then takes that back.
+	afterGraceCheck := func(t *testing.T, read func(*db.Queries)) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tx.Rollback(ctx)) }()
+		_, err = tx.Exec(ctx, `UPDATE ms_billing.app_module_overage_timers SET grace_resolved = true`)
+		require.NoError(t, err)
+		read(q.WithTx(tx))
+	}
 
 	// Live now: Pro has 11 (one over), both Free apps 5 (one over), Business 30.
 	t.Run("LiveModuleTimerCountsByApp", func(t *testing.T) {
@@ -105,9 +126,10 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 	// on Business. The app created with its extra module is not an add-on.
 	t.Run("PendingAddonModuleChargesByPlan", func(t *testing.T) {
 		plans, included := usage.ModuleAllowanceColumns()
-		pending, err := q.PendingAddonModuleChargesByPlan(ctx, db.PendingAddonModuleChargesByPlanParams{
+		params := db.PendingAddonModuleChargesByPlanParams{
 			AccountID: acct.String(), Plans: plans, ModulesIncluded: included, Now: now,
-		})
+		}
+		pending, err := q.PendingAddonModuleChargesByPlan(ctx, params)
 		require.NoError(t, err)
 		addons := map[string]int64{}
 		for _, row := range pending {
@@ -115,11 +137,16 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 			require.True(t, usage.GraceExpiry(later).Equal(row.ChargeEta))
 		}
 		require.Equal(t, map[string]int64{pro: 1, free: 1}, addons)
+		afterGraceCheck(t, func(q *db.Queries) {
+			settled, err := q.PendingAddonModuleChargesByPlan(ctx, params)
+			require.NoError(t, err)
+			require.Empty(t, settled)
+		})
 	})
 
 	// Created with 8 on Pro none is over; created with 5 on Free one is.
 	t.Run("CoCreatedOverModuleTimersInApp", func(t *testing.T) {
-		over := func(app string, createdAt time.Time, plan usage.Plan) int {
+		over := func(q *db.Queries, app string, createdAt time.Time, plan usage.Plan) int {
 			ids, err := q.CoCreatedOverModuleTimersInApp(ctx, db.CoCreatedOverModuleTimersInAppParams{
 				AccountID: acct.String(), AppID: app, CreatedAt: createdAt,
 				IncludedModules: int32(usage.ModulesIncludedCutoff(plan)), //nolint:gosec // at most MaxInt32
@@ -127,13 +154,16 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 			require.NoError(t, err)
 			return len(ids)
 		}
-		require.Equal(t, 0, over(pro, day(2), usage.PlanPro))
-		require.Equal(t, 1, over(freeFull, day(4), usage.PlanFree))
+		require.Equal(t, 0, over(q, pro, day(2), usage.PlanPro))
+		require.Equal(t, 1, over(q, freeFull, day(4), usage.PlanFree))
+		afterGraceCheck(t, func(q *db.Queries) {
+			require.Equal(t, 0, over(q, freeFull, day(4), usage.PlanFree))
+		})
 	})
 
 	// The same set, until the charge of that one module is started on its own.
 	t.Run("CoCreatedOverModuleTimersInAppForAttempt", func(t *testing.T) {
-		over := func() []string {
+		over := func(q *db.Queries) []string {
 			ids, err := q.CoCreatedOverModuleTimersInAppForAttempt(ctx, db.CoCreatedOverModuleTimersInAppForAttemptParams{
 				AccountID: acct.String(), AppID: freeFull, CreatedAt: day(4),
 				IncludedModules: int32(usage.ModulesIncludedCutoff(usage.PlanFree)), //nolint:gosec // at most MaxInt32
@@ -141,8 +171,9 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 			require.NoError(t, err)
 			return ids
 		}
-		before := over()
+		before := over(q)
 		require.Len(t, before, 1)
+		afterGraceCheck(t, func(q *db.Queries) { require.Empty(t, over(q)) })
 		tag, err := pool.Exec(ctx, `
 			UPDATE ms_billing.app_module_overage_timers timer
 			SET charge_attempted_at = $2,
@@ -153,6 +184,6 @@ func TestPlanModuleQueries_Integration_RankInsideEachApp(t *testing.T) {
 			  AND funding.account_id = timer.account_id`, before[0], now)
 		require.NoError(t, err)
 		require.Equal(t, int64(1), tag.RowsAffected())
-		require.Empty(t, over())
+		require.Empty(t, over(q))
 	})
 }
