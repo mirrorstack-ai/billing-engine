@@ -364,9 +364,13 @@ type AppInfraUsage struct {
 	UnitPriceMicros  int64   `json:"unit_price_micros"` // raw COGS (pre-markup)
 	BillableQuantity float64 `json:"billable_quantity"`
 	ChargedMicros    int64   `json:"charged_micros"` // qty × price × 12/10
-	// CustomerUnitPriceMicros is UnitPriceMicros × 12/10, the per-unit price the
-	// customer is charged (fractional, 37 → 44.4). Additive; the raw field stays.
+	// CustomerUnitPriceMicros is the per-unit price the customer is charged, fee
+	// included (fractional, 37 → 44.4): times BillableQuantity it is ChargedMicros,
+	// up to rounding. Without usage it is UnitPriceMicros × 12/10. The raw field stays.
 	CustomerUnitPriceMicros float64 `json:"customer_unit_price_micros"`
+	// BilledUnitPriceMicros is what the store read as that price: the model's price
+	// on an AI line, the average when several models share it. nil without usage.
+	BilledUnitPriceMicros *float64 `json:"-"`
 }
 
 // AppModuleInfraUsage is one per-MODULE infrastructure line on the app bill
@@ -413,10 +417,14 @@ type AppModuleInfraUsage struct {
 
 	// CustomerUnitPriceMicros is DefaultUnitPriceMicros × 12/10 and
 	// ModuleCustomerUnitPriceMicros is ModuleUnitPriceMicros × 12/10 (nil iff that
-	// is nil): the price the customer is actually charged per unit, so the page
-	// never re-derives the markup. Fractional by design (37 → 44.4).
+	// is nil), so the page never re-derives the markup. Fractional by design
+	// (37 → 44.4). On a line with usage the one that applies (the module's if set)
+	// is the price that billed: times BillableQuantity it is ChargedMicros, up to
+	// rounding.
 	CustomerUnitPriceMicros       float64  `json:"customer_unit_price_micros"`
 	ModuleCustomerUnitPriceMicros *float64 `json:"module_customer_unit_price_micros,omitempty"`
+	// BilledUnitPriceMicros: see AppInfraUsage.
+	BilledUnitPriceMicros *float64 `json:"-"`
 	// PriceSource names where the price that bills this (module, metric) comes
 	// from; see PriceSource. Empty only when the catalog read had no row for it.
 	PriceSource PriceSource `json:"price_source,omitempty"`

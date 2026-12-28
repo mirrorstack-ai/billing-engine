@@ -119,9 +119,8 @@ type LookupModelPriceRow struct {
 // LookupMetricPrice catalog row, the legitimate unpriced-model path) from "a row
 // exists but was RETIRED to active = false". The latter must NOT silently fall
 // back to the catalog's conservative (Haiku-floor) fallback price — that would
-// under-bill a deliberately-retired model at a cheaper rate, defeating the loud
-// revenue-leak guard the rollup enforces for missing infra prices. The Go caller
-// fails the cycle loud on an inactive AI price instead.
+// under-bill a deliberately-retired model at a cheaper rate. The Go caller bills
+// a retired row at this row's own unit_price_micros, the last price it had.
 func (q *Queries) LookupModelPrice(ctx context.Context, arg LookupModelPriceParams) (LookupModelPriceRow, error) {
 	row := q.db.QueryRow(ctx, lookupModelPrice, arg.Metric, arg.Model)
 	var i LookupModelPriceRow
@@ -830,6 +829,64 @@ func (q *Queries) RollupTimeWeightedKind(ctx context.Context, arg RollupTimeWeig
 	return items, nil
 }
 
+const storedLinePrices = `-- name: StoredLinePrices :many
+SELECT ua.app_id, ua.module_id, ua.metric, ua.model, ua.module_version, ua.kind,
+       ua.dev_served, ua.unit_price_micros
+FROM ms_billing.usage_aggregates ua
+JOIN ms_billing.billing_periods bp ON bp.id = ua.period_id
+WHERE ua.account_id = $1::uuid
+  AND bp.period_start = $2::timestamptz
+  AND (to_jsonb(ua) ->> 'set_aside') IS DISTINCT FROM 'true'
+`
+
+type StoredLinePricesParams struct {
+	AccountID   string    `json:"account_id"`
+	PeriodStart time.Time `json:"period_start"`
+}
+
+type StoredLinePricesRow struct {
+	AppID           string              `json:"app_id"`
+	ModuleID        string              `json:"module_id"`
+	Metric          string              `json:"metric"`
+	Model           string              `json:"model"`
+	ModuleVersion   string              `json:"module_version"`
+	Kind            MsBillingMetricKind `json:"kind"`
+	DevServed       bool                `json:"dev_served"`
+	UnitPriceMicros int64               `json:"unit_price_micros"`
+}
+
+// StoredLinePrices returns the unit price of each stored line of one period
+// (billing-engine#219). A line that migration 099 marks set_aside has no real
+// price yet and is left out; to_jsonb reads the mark without requiring the column.
+func (q *Queries) StoredLinePrices(ctx context.Context, arg StoredLinePricesParams) ([]StoredLinePricesRow, error) {
+	rows, err := q.db.Query(ctx, storedLinePrices, arg.AccountID, arg.PeriodStart)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StoredLinePricesRow{}
+	for rows.Next() {
+		var i StoredLinePricesRow
+		if err := rows.Scan(
+			&i.AppID,
+			&i.ModuleID,
+			&i.Metric,
+			&i.Model,
+			&i.ModuleVersion,
+			&i.Kind,
+			&i.DevServed,
+			&i.UnitPriceMicros,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertDeveloperSettlement = `-- name: UpsertDeveloperSettlement :exec
 INSERT INTO ms_billing.developer_settlements (
     period_id, account_id, module_id, developer_id,
@@ -884,7 +941,7 @@ INSERT INTO ms_billing.usage_aggregates (
     aggregation_key, dev_served,
     billable_quantity, unit_price_micros,
     customer_markup_num, customer_markup_den,
-    raw_cost_micros, charged_micros, active_seconds, period_days, rolled_up_at
+    raw_cost_micros, charged_micros, active_seconds, period_days, set_aside, rolled_up_at
 ) VALUES (
     $1::uuid, $2::uuid, $3::uuid, $4::uuid,
     $5::text, $6::text, $7::text,
@@ -893,7 +950,8 @@ INSERT INTO ms_billing.usage_aggregates (
     $11::numeric, $12::bigint,
     $13::integer, $14::integer,
     $15::bigint, $16::bigint,
-    $17::numeric, $18::numeric, now()
+    $17::numeric, $18::numeric,
+    $19::boolean, now()
 )
 ON CONFLICT (
     period_id, app_id, module_id, metric, model, module_version,
@@ -909,7 +967,21 @@ DO UPDATE SET
     charged_micros      = EXCLUDED.charged_micros,
     active_seconds      = EXCLUDED.active_seconds,
     period_days         = EXCLUDED.period_days,
+    set_aside           = EXCLUDED.set_aside,
     rolled_up_at        = EXCLUDED.rolled_up_at
+WHERE NOT (
+    usage_aggregates.set_aside
+    AND EXISTS (
+        SELECT 1
+        FROM ms_billing.billing_periods bp
+        JOIN ms_billing.billing_runs r
+          ON r.account_id = bp.account_id
+         AND r.period_start = bp.period_start AND r.period_end = bp.period_end
+        WHERE bp.id = usage_aggregates.period_id
+          AND (r.status IN ('invoiced', 'proposed') OR r.proposal_attempted_at IS NOT NULL
+               OR r.frozen_charge_cents IS NOT NULL)
+    )
+)
 `
 
 type UpsertUsageAggregateParams struct {
@@ -931,6 +1003,7 @@ type UpsertUsageAggregateParams struct {
 	ChargedMicros     int64               `json:"charged_micros"`
 	ActiveSeconds     pgtype.Numeric      `json:"active_seconds"`
 	PeriodDays        pgtype.Numeric      `json:"period_days"`
+	SetAside          bool                `json:"set_aside"`
 }
 
 // UpsertUsageAggregate writes the snapshotted billable record idempotently:
@@ -956,6 +1029,12 @@ type UpsertUsageAggregateParams struct {
 // to notice. charged_micros IS still computed and stored for a dev_served row:
 // that is the figure the console shows a developer, and it is excluded from
 // money by the readers, never by writing a zero here.
+//
+// A set_aside row (migration 099) is left untouched once its period's bill is
+// final: the run is invoiced, its amount is frozen (migration 035), or it was
+// handed to the intent proposer (migration 083). A later correction of the event
+// cannot reach that bill, so pricing the row again would only make it look
+// billed. Until then a re-run prices it like any other row and clears the mark.
 func (q *Queries) UpsertUsageAggregate(ctx context.Context, arg UpsertUsageAggregateParams) error {
 	_, err := q.db.Exec(ctx, upsertUsageAggregate,
 		arg.PeriodID,
@@ -976,6 +1055,7 @@ func (q *Queries) UpsertUsageAggregate(ctx context.Context, arg UpsertUsageAggre
 		arg.ChargedMicros,
 		arg.ActiveSeconds,
 		arg.PeriodDays,
+		arg.SetAside,
 	)
 	return err
 }
