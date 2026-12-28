@@ -50,12 +50,14 @@ WHERE scope = $1 AND scope_id = $2 AND category = $3 AND template_key = $4;
 -- developer spent an afternoon exercising a paid meter on a laptop. The
 -- exclusion is here rather than in the ingest hook so it also holds for the
 -- periodic re-evaluation, which never sees an individual event.
+--
+-- A user counts once per meter: the daily run splits one price over the versions
+-- the user was active on, so a version is not a second user.
 -- name: AppPeriodSpendMicros :one
 WITH base_events AS (
     SELECT
         module_id, metric, aggregation_key, subject,
         COALESCE(model, '') AS model,
-        COALESCE(module_version, '') AS module_version,
         value
     FROM ms_billing.usage_events
     WHERE app_id = $1
@@ -64,16 +66,16 @@ WITH base_events AS (
       AND dev_served = false
 ),
 billable_events AS (
-    SELECT module_id, metric, model, module_version, value AS billable_value
+    SELECT module_id, metric, model, value AS billable_value
     FROM base_events
     WHERE aggregation_key IS DISTINCT FROM 'subject'
     UNION ALL
     SELECT
-        module_id, metric, model, module_version,
+        module_id, metric, model,
         MAX(value)::numeric AS billable_value
     FROM base_events
     WHERE aggregation_key = 'subject'
-    GROUP BY module_id, metric, model, module_version, subject
+    GROUP BY module_id, metric, model, subject
 )
 SELECT COALESCE(SUM(e.billable_value * COALESCE(md.unit_price_micros, 0)), 0)::numeric AS total_raw_cost_micros
 FROM billable_events e

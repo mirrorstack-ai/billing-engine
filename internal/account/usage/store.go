@@ -2015,14 +2015,19 @@ func (s *pgxStore) AppInfraBill(ctx context.Context, accountID, appID uuid.UUID,
 		if err != nil {
 			return nil, fmt.Errorf("decode charged_micros for infra metric %q: %w", r.Metric, err)
 		}
+		billed, err := floatPtrFromNumeric(r.BilledUnitPriceMicros)
+		if err != nil {
+			return nil, fmt.Errorf("decode billed_unit_price_micros for infra metric %q: %w", r.Metric, err)
+		}
 		out = append(out, AppInfraUsage{
-			Metric:           r.Metric,
-			Kind:             Kind(r.Kind),
-			Unit:             r.Unit,
-			Group:            string(r.DisplayGroup),
-			UnitPriceMicros:  r.UnitPriceMicros,
-			BillableQuantity: qty,
-			ChargedMicros:    charged,
+			Metric:                r.Metric,
+			Kind:                  Kind(r.Kind),
+			Unit:                  r.Unit,
+			Group:                 string(r.DisplayGroup),
+			UnitPriceMicros:       r.UnitPriceMicros,
+			BillableQuantity:      qty,
+			ChargedMicros:         charged,
+			BilledUnitPriceMicros: billed,
 		})
 	}
 	return out, nil
@@ -2062,10 +2067,16 @@ func (s *pgxStore) AppModuleInfraBill(ctx context.Context, accountID, appID uuid
 		if err != nil {
 			return nil, fmt.Errorf("decode charged_micros for infra metric %q: %w", r.Metric, err)
 		}
+		billed, err := floatPtrFromNumeric(r.BilledUnitPriceMicros)
+		if err != nil {
+			return nil, fmt.Errorf("decode billed_unit_price_micros for infra metric %q: %w", r.Metric, err)
+		}
 		// NULL module override → leave nil (plain mode on the wire). A non-NULL
 		// value (incl. an explicit 0 = ms.Price(0) full absorb) points to a copy.
+		// An AI line billed at its model's price is plain too: the module's own
+		// price did not bill it.
 		var modulePrice *int64
-		if r.ModuleUnitPriceMicros.Valid {
+		if r.ModuleUnitPriceMicros.Valid && !r.ModelPriced {
 			mp := r.ModuleUnitPriceMicros.Int64
 			modulePrice = &mp
 		}
@@ -2081,6 +2092,7 @@ func (s *pgxStore) AppModuleInfraBill(ctx context.Context, accountID, appID uuid
 			DefaultUnitPriceMicros: r.DefaultUnitPriceMicros,
 			ModuleUnitPriceMicros:  modulePrice,
 			ChargedMicros:          charged,
+			BilledUnitPriceMicros:  billed,
 		})
 	}
 	return out, nil
