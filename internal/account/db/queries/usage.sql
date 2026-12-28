@@ -867,15 +867,17 @@ live AS (
         e.module_version                                    AS module_version,
         e.dev_served                                        AS dev_served,
         COALESCE(SUM(e.billable_value), 0)::numeric         AS billable_quantity,
-        COALESCE(MAX(md.unit_price_micros), 0)::bigint     AS unit_price_micros,
+        -- An AI line has the price of its model, as in the daily run
+        -- (cycle.MetricPriceMicros); the catalog row is for a model without one.
+        COALESCE(MAX(COALESCE(mp.unit_price_micros, md.unit_price_micros)), 0)::bigint AS unit_price_micros,
         -- Custom metric → qty × price (identity 1×). Reserved infra.* / platform.*
         -- → qty × price × 12/10 (the SAME 1.2× the rollup freezes; mirrors
         -- cycle.infraMarkupNum/Den). metric is a GROUP BY column, so the CASE is
         -- constant within each group.
         CASE
             WHEN e.metric LIKE 'infra.%' OR e.metric LIKE 'platform.%'
-                THEN COALESCE(SUM(e.priced_value * COALESCE(md.unit_price_micros, 0)), 0) * 12 / 10
-            ELSE COALESCE(SUM(e.priced_value * COALESCE(md.unit_price_micros, 0)), 0)
+                THEN COALESCE(SUM(e.priced_value * COALESCE(mp.unit_price_micros, md.unit_price_micros, 0)), 0) * 12 / 10
+            ELSE COALESCE(SUM(e.priced_value * COALESCE(mp.unit_price_micros, md.unit_price_micros, 0)), 0)
         END::numeric                                       AS charged_micros,
         -- Only a keyed peak line carries a live window (keyed_windows above);
         -- every other kind stays NULL before the period rolls up, type-matched
@@ -883,6 +885,8 @@ live AS (
         MAX(e.active_seconds)::numeric                     AS active_seconds,
         (MAX(e.period_seconds) / 86400)::numeric           AS period_days
     FROM live_values e
+    LEFT JOIN ms_billing.metric_model_prices mp
+        ON mp.metric = e.metric AND mp.model = e.model AND e.model <> ''
     LEFT JOIN ms_billing.metric_definitions md
         ON md.module_id = e.module_id AND md.metric = e.metric
     GROUP BY e.module_id, e.metric, e.kind, e.model, e.module_version, e.dev_served
@@ -943,7 +947,9 @@ ORDER BY module_id, metric, model, module_version, dev_served;
 WITH rolled AS (
     SELECT ua.metric                                       AS metric,
            COALESCE(SUM(ua.billable_quantity), 0)::numeric AS billable_quantity,
-           COALESCE(SUM(ua.charged_micros), 0)::numeric    AS charged_micros
+           COALESCE(SUM(ua.charged_micros), 0)::numeric    AS charged_micros,
+           SUM(ua.billable_quantity * ua.unit_price_micros * ua.customer_markup_num / ua.customer_markup_den)::numeric
+                                                           AS unrounded_micros
     FROM ms_billing.usage_aggregates ua
     JOIN ms_billing.billing_periods bp
         ON bp.id = ua.period_id
@@ -964,9 +970,11 @@ WITH rolled AS (
 live AS (
     SELECT e.metric                                        AS metric,
            COALESCE(SUM(e.value), 0)::numeric              AS billable_quantity,
-           (COALESCE(SUM(e.value * COALESCE(md.unit_price_micros, 0)), 0) * 12 / 10)::numeric
+           (COALESCE(SUM(e.value * COALESCE(mp.unit_price_micros, md.unit_price_micros, 0)), 0) * 12 / 10)::numeric
                                                            AS charged_micros
     FROM ms_billing.usage_events e
+    LEFT JOIN ms_billing.metric_model_prices mp
+        ON mp.metric = e.metric AND mp.model = e.model AND e.model <> ''
     LEFT JOIN ms_billing.metric_definitions md
         ON md.module_id = e.module_id AND md.metric = e.metric
     WHERE e.account_id  = @account_id::uuid
@@ -979,9 +987,9 @@ live AS (
     GROUP BY e.metric
 ),
 usage AS (
-    SELECT metric, billable_quantity, charged_micros FROM rolled
+    SELECT metric, billable_quantity, charged_micros, unrounded_micros FROM rolled
     UNION ALL
-    SELECT metric, billable_quantity, charged_micros FROM live
+    SELECT metric, billable_quantity, charged_micros, charged_micros FROM live
     WHERE NOT EXISTS (SELECT 1 FROM rolled)
 )
 SELECT md.metric                                       AS metric,
@@ -990,7 +998,11 @@ SELECT md.metric                                       AS metric,
        md.display_group                                AS display_group,
        COALESCE(md.unit_price_micros, 0)::bigint       AS unit_price_micros,
        COALESCE(u.billable_quantity, 0)::numeric       AS billable_quantity,
-       COALESCE(u.charged_micros, 0)::numeric          AS charged_micros
+       COALESCE(u.charged_micros, 0)::numeric          AS charged_micros,
+       -- The price per unit that billed this line, with the fee; the average when
+       -- several models share the line. NULL without usage.
+       (u.unrounded_micros / NULLIF(u.billable_quantity, 0))::numeric
+                                                       AS billed_unit_price_micros
 FROM ms_billing.metric_definitions md
 LEFT JOIN usage u ON u.metric = md.metric
 WHERE md.module_id = '00000000-0000-0000-0000-000000000000'
@@ -1035,7 +1047,8 @@ ORDER BY md.display_group, md.metric;
 --     switch — do NOT COALESCE it to the default on the wire (the store decodes it as a
 --     nullable *int64; NULL ⇔ render the plain line at the default price).
 --   * charged_micros = round_half_up(qty × COALESCE(override, default) × 12/10). Markup
---     (cycle.infraMarkupNum/Den = 12/10) applied EXACTLY ONCE inline; both unit prices are
+--     (cycle.infraMarkupNum/Den = 12/10) applied EXACTLY ONCE inline; an AI event whose
+--     model has a price bills that price instead of either (model_priced). Both unit prices are
 --     raw pre-markup COGS. ms.Price(0) → override 0 → charged 0 (full absorb), no special case.
 --
 -- The resolution chain composes decision 15/19: (module,metric,version) → (module,metric)
@@ -1055,10 +1068,15 @@ WITH rolled AS (
            ua.module_version                               AS module_version,
            ua.metric                                       AS metric,
            COALESCE(SUM(ua.billable_quantity), 0)::numeric AS billable_quantity,
-           COALESCE(SUM(ua.charged_micros), 0)::numeric    AS charged_micros
+           COALESCE(SUM(ua.charged_micros), 0)::numeric    AS charged_micros,
+           SUM(ua.billable_quantity * ua.unit_price_micros * ua.customer_markup_num / ua.customer_markup_den)::numeric
+                                                           AS unrounded_micros,
+           BOOL_OR(mp.model IS NOT NULL)::boolean          AS model_priced
     FROM ms_billing.usage_aggregates ua
     JOIN ms_billing.billing_periods bp
         ON bp.id = ua.period_id
+    LEFT JOIN ms_billing.metric_model_prices mp
+        ON mp.metric = ua.metric AND mp.model = ua.model AND ua.model <> ''
     WHERE ua.account_id   = @account_id::uuid
       AND ua.app_id       = @app_id::uuid
       AND bp.period_start = @period_start::timestamptz
@@ -1076,11 +1094,14 @@ live AS (
            COALESCE(e.module_version, '')                  AS module_version,
            e.metric                                        AS metric,
            COALESCE(SUM(e.value), 0)::numeric              AS billable_quantity,
-           -- COALESCE(override, default) is constant within each (module, metric)
-           -- group, so the SUM reduces to price × Σ value; markup applied once.
-           (COALESCE(SUM(e.value * COALESCE(md_ovr.unit_price_micros, md_def.unit_price_micros, 0)), 0) * 12 / 10)::numeric
-                                                           AS charged_micros
+           -- The model's price wins over the module's own, as in the daily run
+           -- (cycle.MetricPriceMicros); markup applied once.
+           (COALESCE(SUM(e.value * COALESCE(mp.unit_price_micros, md_ovr.unit_price_micros, md_def.unit_price_micros, 0)), 0) * 12 / 10)::numeric
+                                                           AS charged_micros,
+           BOOL_OR(mp.model IS NOT NULL)::boolean          AS model_priced
     FROM ms_billing.usage_events e
+    LEFT JOIN ms_billing.metric_model_prices mp
+        ON mp.metric = e.metric AND mp.model = e.model AND e.model <> ''
     JOIN ms_billing.metric_definitions md_def
         ON md_def.module_id = '00000000-0000-0000-0000-000000000000'
        AND md_def.metric = e.metric
@@ -1096,9 +1117,9 @@ live AS (
     GROUP BY e.module_id, COALESCE(e.module_version, ''), e.metric
 ),
 usage AS (
-    SELECT module_id, module_version, metric, billable_quantity, charged_micros FROM rolled
+    SELECT module_id, module_version, metric, billable_quantity, charged_micros, unrounded_micros, model_priced FROM rolled
     UNION ALL
-    SELECT module_id, module_version, metric, billable_quantity, charged_micros FROM live
+    SELECT module_id, module_version, metric, billable_quantity, charged_micros, charged_micros, model_priced FROM live
     WHERE NOT EXISTS (SELECT 1 FROM rolled)
 )
 SELECT u.module_id                                     AS module_id,
@@ -1109,8 +1130,13 @@ SELECT u.module_id                                     AS module_id,
        md_def.display_group                            AS display_group,
        COALESCE(md_def.unit_price_micros, 0)::bigint   AS default_unit_price_micros,
        md_ovr.unit_price_micros                        AS module_unit_price_micros,
+       -- true: an AI line billed at its model's price, not at the module's own.
+       u.model_priced                                  AS model_priced,
        u.billable_quantity                             AS billable_quantity,
-       u.charged_micros                                AS charged_micros
+       u.charged_micros                                AS charged_micros,
+       -- See AppInfraBillLines.
+       (u.unrounded_micros / NULLIF(u.billable_quantity, 0))::numeric
+                                                       AS billed_unit_price_micros
 FROM usage u
 JOIN ms_billing.metric_definitions md_def
     ON md_def.module_id = '00000000-0000-0000-0000-000000000000'

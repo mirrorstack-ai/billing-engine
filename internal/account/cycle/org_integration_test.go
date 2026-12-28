@@ -5,6 +5,7 @@ package cycle_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -281,4 +282,70 @@ func TestOrgUnbilledBacklog_KeyedSubjectIsAppScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(200), backlog,
 		"the same subject contributes once in each authoritative app scope")
+}
+
+// TestOrgUnbilledBacklog_EqualsTheDailyRun: the open amount shown before somebody
+// takes over the organization's bill is what the daily run charges after it: AI
+// tokens at their model's price, platform usage of a module with no price of its
+// own at the platform price, and one user on seven module versions once.
+func TestOrgUnbilledBacklog_EqualsTheDailyRun(t *testing.T) {
+	pool := testutil.NewTestDB(t)
+	store := cycle.NewStore(pool)
+	ctx := context.Background()
+	orgID, accountID, appID, moduleID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	now := mustTime(t, "2026-07-20T12:00:00Z")
+	_, err := pool.Exec(ctx, `
+		INSERT INTO ms_billing.accounts (id, owner_kind, owner_org_id, activated_at)
+		VALUES ($1, 'org', $2, '2026-07-06T12:00:00Z')`, accountID, orgID)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO ms_billing.org_billing_designations (org_id, funding, updated_by)
+		VALUES ($1, 'org', $2)`, orgID, uuid.New())
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO ms_billing.apps
+		    (app_id, account_id, owner_org_id, module_count, created_module_count, created_at)
+		VALUES ($1, NULL, $2, 0, 0, '2026-06-01T00:00:00Z')`, appID, orgID)
+	require.NoError(t, err)
+
+	const insert = `
+		INSERT INTO ms_billing.usage_events
+		    (event_id, account_id, app_id, module_id, metric, kind, value, model, recorded_at)
+		VALUES ($1, NULL, $2, $3, $4, 'sum', $5, $6, '2026-06-20T00:00:00Z')`
+	// 3 x 10000 x 1.2, the Sonnet 5.5 output price per 1k tokens of migration 092.
+	_, err = pool.Exec(ctx, insert, uuid.NewString(), appID, usage.PlatformInfraModuleID(),
+		"infra.ai.output.tokens", 3, "anthropic.claude-sonnet-5-5")
+	require.NoError(t, err)
+	// 2 x 40450 x 1.2, the platform price of migration 051.
+	_, err = pool.Exec(ctx, insert, uuid.NewString(), appID, moduleID, "infra.task.vcpu.hours", 2, nil)
+	require.NoError(t, err)
+
+	seedMetricDef(t, pool, moduleID, "auth.signin", usage.KindPeak, 20_000)
+	_, err = pool.Exec(ctx, `
+		UPDATE ms_billing.metric_definitions SET aggregation_key='subject'
+		WHERE module_id=$1 AND metric='auth.signin'`, moduleID)
+	require.NoError(t, err)
+	for v := 0; v < 7; v++ {
+		at := mustTime(t, "2026-06-10T00:00:00Z").AddDate(0, 0, v)
+		_, err = pool.Exec(ctx, `
+			INSERT INTO ms_billing.usage_events
+			    (event_id, account_id, app_id, module_id, metric, kind, value, module_version,
+			     recorded_at, observation_version, subject, metadata, occurred_at, billable_at,
+			     aggregation_key, payload_fingerprint, occurrence_policy)
+			VALUES ($1, NULL, $2, $3, 'auth.signin', 'peak', 1, $4, $5, 2, 'one-user', '{}'::json,
+			        $5, $5, 'subject', $6, 'on_time')`,
+			uuid.NewString(), appID, moduleID, fmt.Sprintf("v1.0.%d", v), at, make([]byte, 32))
+		require.NoError(t, err)
+	}
+
+	backlog, err := store.OrgUnbilledBacklogMicros(ctx, orgID)
+	require.NoError(t, err)
+	require.EqualValues(t, 36_000+97_080+20_000, backlog)
+
+	svc := cycle.NewService(store, nil).WithNow(func() time.Time { return now })
+	_, err = svc.SweepUnattachedOrgUsage(ctx)
+	require.NoError(t, err)
+	rolled, err := svc.RollupPeriod(ctx, accountID, mustTime(t, "2026-07-06T00:00:00Z"), mustTime(t, "2026-08-06T00:00:00Z"))
+	require.NoError(t, err)
+	require.Equal(t, rolled.TotalChargedMicros, backlog)
 }
