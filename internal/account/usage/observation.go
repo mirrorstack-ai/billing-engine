@@ -22,6 +22,7 @@ const (
 	observationVersionV2     = 2
 
 	maxSubjectBytes        = 256
+	maxMetricNameBytes     = 128 // the SDK's own limit for a task name
 	maxMetadataBytes       = 4 << 10
 	maxMetadataMembers     = 32
 	maxMetadataDepth       = 4
@@ -30,6 +31,11 @@ const (
 	maxMetadataArrayItems  = 32
 	maxMetadataNumberBytes = 128
 )
+
+// maxUsageValue is the largest quantity one usage event may carry: 1e15, the
+// size of the cap the budget engine puts on a limit (migration 014), and still
+// exact in a float64. No real meter comes near it in one event.
+const maxUsageValue = 1e15
 
 // AggregationKey is an optional catalog-owned grouping identity. The only v2
 // key is subject: on a peak metric it means SUM(MAX(value) per subject). A
@@ -77,6 +83,16 @@ func normalizedObservationVersion(version int) (int, error) {
 	default:
 		return 0, fmt.Errorf("unsupported observation version %d", version)
 	}
+}
+
+func validateMetricName(metric string) error {
+	if metric == "" {
+		return errors.New("metric required")
+	}
+	if len(metric) > maxMetricNameBytes {
+		return fmt.Errorf("metric exceeds %d bytes", maxMetricNameBytes)
+	}
+	return nil
 }
 
 func validateSubject(subject string) error {
