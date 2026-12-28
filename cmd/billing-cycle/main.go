@@ -126,18 +126,7 @@ func main() {
 	runOverageSweep(context.Background(), svc, at, &res)
 	runDomainSweep(context.Background(), svc, at, &res)
 	runPlanChangeSweep(context.Background(), svc, at, &res)
-	slog.Info("billing-cycle local run complete",
-		"as_of", res.AsOf,
-		"activated", res.Activated, "rolled_up", res.RolledUp, "processed", res.Processed, "charged", res.Charged,
-		"skipped_no_pm", res.SkippedNoPM, "zero_arrears", res.ZeroArrears,
-		"already_run", res.AlreadyRun, "failed_runs", res.FailedRuns, "failed", res.Failed,
-		"unactivated_candidates", res.UnactivatedCandidates, "unactivated_rolled_up", res.UnactivatedRolledUp,
-		"unactivated_failed", res.UnactivatedFailed,
-		"unpriced_custom_metrics", res.UnpricedCustomMetrics,
-		"overage_candidates", res.OverageCandidates, "overage_charged", res.OverageCharged,
-		"overage_skipped", res.OverageSkipped, "overage_failed", res.OverageFailed,
-		"domain_candidates", res.DomainCandidates, "domain_charged", res.DomainCharged,
-		"domain_skipped", res.DomainSkipped, "domain_failed", res.DomainFailed)
+	slog.Info("billing-cycle local run complete", res.summary()...)
 	if res.Failed > 0 || sweepFailed {
 		os.Exit(1)
 	}
@@ -558,22 +547,13 @@ func handler(svc *cycle.Service) func(context.Context, events.CloudWatchEvent) e
 		runOverageSweep(ctx, svc, at.UTC(), &res)
 		runDomainSweep(ctx, svc, at.UTC(), &res)
 		runPlanChangeSweep(ctx, svc, at.UTC(), &res)
-		slog.InfoContext(ctx, "billing-cycle lambda run complete",
-			"as_of", res.AsOf,
-			"activated", res.Activated, "rolled_up", res.RolledUp, "processed", res.Processed, "charged", res.Charged,
-			"skipped_no_pm", res.SkippedNoPM, "zero_arrears", res.ZeroArrears,
-			"already_run", res.AlreadyRun, "failed_runs", res.FailedRuns, "failed", res.Failed,
-			"unactivated_candidates", res.UnactivatedCandidates, "unactivated_rolled_up", res.UnactivatedRolledUp,
-			"unactivated_failed", res.UnactivatedFailed,
-			"unpriced_custom_metrics", res.UnpricedCustomMetrics,
-			"overage_candidates", res.OverageCandidates, "overage_charged", res.OverageCharged,
-			"overage_skipped", res.OverageSkipped, "overage_failed", res.OverageFailed,
-			"domain_candidates", res.DomainCandidates, "domain_charged", res.DomainCharged,
-			"domain_skipped", res.DomainSkipped, "domain_failed", res.DomainFailed)
+		slog.InfoContext(ctx, "billing-cycle lambda run complete", res.summary()...)
 		// A per-account charge failure (or a per-app proration failure) is recorded
 		// (billing_runs status='failed')
 		// and does NOT fail the batch — the next cycle retries it. The handler
-		// returns nil so EventBridge doesn't replay the whole batch.
+		// returns nil so EventBridge doesn't replay the whole batch, which also
+		// means the Lambda error count stays 0. The summary above is what says
+		// an account was not billed: see cycleResult.summary.
 		return nil
 	}
 }
@@ -598,6 +578,21 @@ type cycleResult struct {
 	// metric, module_version) custom lines per account that billed 0 for want of
 	// any price (billing-engine#121). Each is also logged where it was rolled up.
 	UnpricedCustomMetrics int
+	// SetAsideLines totals RollupSummary.SetAsideLines across every rollup of
+	// this run: usage lines stored at 0 with the set_aside mark.
+	SetAsideLines int
+	// failedAccounts holds each account whose close failed in this run, once,
+	// however many of its steps failed. Its size is failed_accounts in the run
+	// summary. Written only through failAccount.
+	failedAccounts map[uuid.UUID]struct{}
+	// ListFailed is 1 when a list of accounts could not be read. Nobody on that
+	// list was looked at, so no other number of the run can show it.
+	ListFailed int
+	// SkippedPrepaid / SkippedCeiling count accounts whose usage was kept but not
+	// charged: the account is prepaid or went over its credit limit, or the
+	// amount is above its spend ceiling.
+	SkippedPrepaid int
+	SkippedCeiling int
 
 	// Mid-period per-module overage grace sweep (migration 033, Leg 1).
 	OverageCandidates int // install timers past their grace window this sweep evaluated
@@ -617,6 +612,38 @@ type cycleResult struct {
 	PlanChangeSettled    int // finished this sweep
 	PlanChangeSkipped    int // still pending (no usable card yet)
 	PlanChangeFailed     int // per-change errors (counted, never abort)
+}
+
+// failAccount counts one failed step of one account.
+func (r *cycleResult) failAccount(accountID uuid.UUID) {
+	if r.failedAccounts == nil {
+		r.failedAccounts = make(map[uuid.UUID]struct{})
+	}
+	r.failedAccounts[accountID] = struct{}{}
+	r.Failed++
+}
+
+// summary is the run-summary log line's fields, one list for the Lambda and the
+// local run. Every field is always written, 0 included, so a log metric filter
+// can read it by name and a healthy run differs from a missing one. The two an
+// alarm reads are failed, which covers failed_accounts and list_failed, and
+// set_aside_lines.
+func (r *cycleResult) summary() []any {
+	return []any{
+		"as_of", r.AsOf,
+		"activated", r.Activated, "rolled_up", r.RolledUp, "processed", r.Processed, "charged", r.Charged,
+		"skipped_no_pm", r.SkippedNoPM, "zero_arrears", r.ZeroArrears,
+		"already_run", r.AlreadyRun, "failed_runs", r.FailedRuns, "failed", r.Failed,
+		"failed_accounts", len(r.failedAccounts), "list_failed", r.ListFailed,
+		"skipped_prepaid", r.SkippedPrepaid, "skipped_ceiling", r.SkippedCeiling,
+		"unactivated_candidates", r.UnactivatedCandidates, "unactivated_rolled_up", r.UnactivatedRolledUp,
+		"unactivated_failed", r.UnactivatedFailed,
+		"unpriced_custom_metrics", r.UnpricedCustomMetrics, "set_aside_lines", r.SetAsideLines,
+		"overage_candidates", r.OverageCandidates, "overage_charged", r.OverageCharged,
+		"overage_skipped", r.OverageSkipped, "overage_failed", r.OverageFailed,
+		"domain_candidates", r.DomainCandidates, "domain_charged", r.DomainCharged,
+		"domain_skipped", r.DomainSkipped, "domain_failed", r.DomainFailed,
+	}
 }
 
 // runCycle closes every card-bound account's just-ended ANCHORED period as of
@@ -647,6 +674,7 @@ func runCycle(ctx context.Context, svc *cycle.Service, at time.Time) cycleResult
 	accounts, err := svc.ActivatedAccounts(ctx)
 	if err != nil {
 		slog.ErrorContext(ctx, "list activated accounts failed", "error", err)
+		res.ListFailed = 1
 		res.Failed++
 		return res
 	}
@@ -682,22 +710,23 @@ func runCycle(ctx context.Context, svc *cycle.Service, at time.Time) cycleResult
 		if err != nil {
 			slog.ErrorContext(ctx, "rollup failed", "account_id", a.ID,
 				"period_start", start, "period_end", end, "error", err)
-			res.Failed++
+			res.failAccount(a.ID)
 			continue
 		}
 		res.UnpricedCustomMetrics += len(summary.UnpricedCustomMetrics)
+		res.SetAsideLines += summary.SetAsideLines
 		if len(summary.Aggregates) == 0 {
 			hasApps, err := svc.AccountHasLiveApps(ctx, a.ID, end)
 			if err != nil {
 				slog.ErrorContext(ctx, "live app roster check failed", "account_id", a.ID, "error", err)
-				res.Failed++
+				res.failAccount(a.ID)
 				continue
 			}
 			if !hasApps {
 				hasDomains, err := svc.AccountHasLiveDomains(ctx, a.ID, end)
 				if err != nil {
 					slog.ErrorContext(ctx, "live custom-domain check failed", "account_id", a.ID, "error", err)
-					res.Failed++
+					res.failAccount(a.ID)
 					continue
 				}
 				if !hasDomains {
@@ -714,7 +743,7 @@ func runCycle(ctx context.Context, svc *cycle.Service, at time.Time) cycleResult
 		// never fatal to the charge.
 		if demerit, applied, err := svc.CloseDemerit(ctx, a.ID, end); err != nil {
 			slog.ErrorContext(ctx, "demerit close transition failed", "account_id", a.ID, "period_end", end, "error", err)
-			res.Failed++
+			res.failAccount(a.ID)
 		} else if applied {
 			slog.InfoContext(ctx, "demerit close transition applied", "account_id", a.ID, "period_end", end, "demerit", demerit)
 		}
@@ -728,7 +757,7 @@ func runCycle(ctx context.Context, svc *cycle.Service, at time.Time) cycleResult
 			slog.ErrorContext(ctx, "usage allowance read failed; not charging without it",
 				"account_id", a.ID, "period_start", start, "period_end", end, "error", err)
 			res.FailedRuns++
-			res.Failed++
+			res.failAccount(a.ID)
 			continue
 		}
 		chargeSummary, err := svc.RunBillingCycle(ctx, a.ID, start, end, allowanceMicros)
@@ -739,7 +768,7 @@ func runCycle(ctx context.Context, svc *cycle.Service, at time.Time) cycleResult
 			slog.ErrorContext(ctx, "account billing cycle failed",
 				"account_id", a.ID, "period_start", start, "period_end", end, "error", err)
 			res.FailedRuns++
-			res.Failed++
+			res.failAccount(a.ID)
 			continue
 		}
 		tally(&res, a.ID, chargeSummary)
@@ -766,6 +795,7 @@ func runUnactivatedRollup(ctx context.Context, svc unactivatedRoller, at time.Ti
 	accounts, err := svc.UnactivatedAccountsWithUsage(ctx, start, end)
 	if err != nil {
 		slog.ErrorContext(ctx, "list unactivated accounts with usage failed", "error", err)
+		res.ListFailed = 1
 		res.UnactivatedFailed++
 		res.Failed++
 		return
@@ -780,10 +810,11 @@ func runUnactivatedRollup(ctx context.Context, svc unactivatedRoller, at time.Ti
 			slog.ErrorContext(ctx, "unactivated account rollup failed", "account_id", accountID,
 				"period_start", start, "period_end", end, "error", err)
 			res.UnactivatedFailed++
-			res.Failed++
+			res.failAccount(accountID)
 			continue
 		}
 		res.UnpricedCustomMetrics += len(summary.UnpricedCustomMetrics)
+		res.SetAsideLines += summary.SetAsideLines
 		res.UnactivatedRolledUp++
 	}
 }
@@ -890,8 +921,13 @@ func tally(res *cycleResult, accountID uuid.UUID, s *cycle.ChargeSummary) {
 		res.AlreadyRun++
 	case s.Status == cycle.RunStatusSkippedNoPM:
 		res.SkippedNoPM++
+	case s.Status == cycle.RunStatusSkippedPrepaid:
+		res.SkippedPrepaid++
+	case s.Status == cycle.RunStatusSkippedCeiling:
+		res.SkippedCeiling++
 	case s.Status == cycle.RunStatusFailed:
 		res.FailedRuns++
+		res.failAccount(accountID)
 	case s.Status == cycle.RunStatusInvoiced && s.ChargedCents == 0:
 		// Nothing was actually invoiced: usage arrears AND advance base both 0
 		// (ChargedCents, not ArrearsMicros — a base-only boundary invoice has

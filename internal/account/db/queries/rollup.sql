@@ -421,9 +421,8 @@ WHERE module_id = $1 AND metric = $2 AND module_version = $3;
 -- LookupMetricPrice catalog row, the legitimate unpriced-model path) from "a row
 -- exists but was RETIRED to active = false". The latter must NOT silently fall
 -- back to the catalog's conservative (Haiku-floor) fallback price — that would
--- under-bill a deliberately-retired model at a cheaper rate, defeating the loud
--- revenue-leak guard the rollup enforces for missing infra prices. The Go caller
--- fails the cycle loud on an inactive AI price instead.
+-- under-bill a deliberately-retired model at a cheaper rate. The Go caller bills
+-- a retired row at this row's own unit_price_micros, the last price it had.
 -- name: LookupModelPrice :one
 SELECT unit_price_micros, active
 FROM ms_billing.metric_model_prices
@@ -452,13 +451,19 @@ WHERE metric = $1 AND model = $2;
 -- to notice. charged_micros IS still computed and stored for a dev_served row:
 -- that is the figure the console shows a developer, and it is excluded from
 -- money by the readers, never by writing a zero here.
+--
+-- A set_aside row (migration 099) is left untouched once its period's bill is
+-- final: the run is invoiced, its amount is frozen (migration 035), or it was
+-- handed to the intent proposer (migration 083). A later correction of the event
+-- cannot reach that bill, so pricing the row again would only make it look
+-- billed. Until then a re-run prices it like any other row and clears the mark.
 -- name: UpsertUsageAggregate :exec
 INSERT INTO ms_billing.usage_aggregates (
     period_id, account_id, app_id, module_id, metric, model, module_version, kind,
     aggregation_key, dev_served,
     billable_quantity, unit_price_micros,
     customer_markup_num, customer_markup_den,
-    raw_cost_micros, charged_micros, active_seconds, period_days, rolled_up_at
+    raw_cost_micros, charged_micros, active_seconds, period_days, set_aside, rolled_up_at
 ) VALUES (
     @period_id::uuid, @account_id::uuid, @app_id::uuid, @module_id::uuid,
     @metric::text, @model::text, @module_version::text,
@@ -467,7 +472,8 @@ INSERT INTO ms_billing.usage_aggregates (
     @billable_quantity::numeric, @unit_price_micros::bigint,
     @customer_markup_num::integer, @customer_markup_den::integer,
     @raw_cost_micros::bigint, @charged_micros::bigint,
-    sqlc.narg(active_seconds)::numeric, sqlc.narg(period_days)::numeric, now()
+    sqlc.narg(active_seconds)::numeric, sqlc.narg(period_days)::numeric,
+    @set_aside::boolean, now()
 )
 ON CONFLICT (
     period_id, app_id, module_id, metric, model, module_version,
@@ -483,7 +489,21 @@ DO UPDATE SET
     charged_micros      = EXCLUDED.charged_micros,
     active_seconds      = EXCLUDED.active_seconds,
     period_days         = EXCLUDED.period_days,
-    rolled_up_at        = EXCLUDED.rolled_up_at;
+    set_aside           = EXCLUDED.set_aside,
+    rolled_up_at        = EXCLUDED.rolled_up_at
+WHERE NOT (
+    usage_aggregates.set_aside
+    AND EXISTS (
+        SELECT 1
+        FROM ms_billing.billing_periods bp
+        JOIN ms_billing.billing_runs r
+          ON r.account_id = bp.account_id
+         AND r.period_start = bp.period_start AND r.period_end = bp.period_end
+        WHERE bp.id = usage_aggregates.period_id
+          AND (r.status IN ('invoiced', 'proposed') OR r.proposal_attempted_at IS NOT NULL
+               OR r.frozen_charge_cents IS NOT NULL)
+    )
+);
 
 -- ModuleIncomeForPeriod sums charged_micros per module across the period's
 -- usage_aggregates — the settlement "income" input. Grouped by module so the
