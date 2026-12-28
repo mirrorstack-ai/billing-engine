@@ -164,13 +164,40 @@ func TestProcess_CustomerCreated_LogOnly(t *testing.T) {
 func TestProcess_CustomerUpdated_SyncsDefault(t *testing.T) {
 	v := &webhooktest.FakeVerifier{Event: customerEvent("evt_u1", "customer.updated", "cus_x", "pm_default")}
 	s := webhooktest.NewFakeStore()
-	r := newRouter(v, s)
+	r := newRouterWithCharges(v, s, &webhooktest.FakeChargeRetriever{
+		CustomerDefaults: map[string]string{"cus_x": "pm_default"},
+	})
 
 	res := r.Process(context.Background(), []byte(`{}`), "sig")
 
 	require.Equal(t, 200, res.HTTPStatus)
 	require.Equal(t, webhook.StatusOK, res.Status)
 	require.Equal(t, []string{"cus_x=pm_default"}, s.DefaultsSet)
+}
+
+func TestProcess_CustomerUpdated_AnOlderEventDoesNotPutTheOldCardBack(t *testing.T) {
+	// The event still names the card of its time; Stripe has a newer one.
+	v := &webhooktest.FakeVerifier{Event: customerEvent("evt_late", "customer.updated", "cus_x", "pm_old")}
+	s := webhooktest.NewFakeStore()
+	r := newRouterWithCharges(v, s, &webhooktest.FakeChargeRetriever{
+		CustomerDefaults: map[string]string{"cus_x": "pm_new"},
+	})
+
+	res := r.Process(context.Background(), []byte(`{}`), "sig")
+
+	require.Equal(t, 200, res.HTTPStatus)
+	require.Equal(t, []string{"cus_x=pm_new"}, s.DefaultsSet)
+}
+
+func TestProcess_CustomerUpdated_ReadFailureIsTriedAgain(t *testing.T) {
+	v := &webhooktest.FakeVerifier{Event: customerEvent("evt_read", "customer.updated", "cus_x", "pm_old")}
+	s := webhooktest.NewFakeStore()
+	r := newRouterWithCharges(v, s, &webhooktest.FakeChargeRetriever{ErrGetCustomer: errors.New("stripe unavailable")})
+
+	res := r.Process(context.Background(), []byte(`{}`), "sig")
+
+	require.Equal(t, 500, res.HTTPStatus)
+	require.Empty(t, s.DefaultsSet)
 }
 
 func TestProcess_CustomerUpdated_NoAccountRow_DriftWarning(t *testing.T) {
@@ -562,6 +589,37 @@ func TestProcess_InvoicePaid_SettlesLedgerBeforeMissingMirrorReturnAndObservesOn
 	require.Equal(t, webhook.StatusDriftWarning, res.Status)
 	require.Equal(t, []string{"in_credit", "in_credit"}, manual.calls)
 	require.Equal(t, []uuid.UUID{accountID}, observer.accounts)
+}
+
+// A delivery that stopped after booking the credit is worked again and finds the
+// credit booked (Transitioned false). The standing was never sent.
+func TestProcess_InvoicePaid_CreditBookedBeforeStillSendsTheStanding(t *testing.T) {
+	for _, mirrored := range []bool{false, true} {
+		accountID, ledgerID := uuid.New(), uuid.New()
+		v := &webhooktest.FakeVerifier{Event: creditInvoiceEvent(
+			"evt_credit_again", "invoice.paid", "in_credit", "paid", 501, 501,
+			"purchase", accountID, ledgerID,
+		)}
+		s := webhooktest.NewFakeStore()
+		s.InvoiceFound = mirrored
+		observer := &creditObserver{}
+		notifier := &recordingNotifier{}
+		manual := &recordingCreditPaidReconciler{results: []creditledger.Settlement{{
+			Found: true, Transitioned: false,
+			AccountID: accountID, LedgerID: ledgerID, Type: "purchase",
+		}}}
+		r := newRouter(v, s).
+			WithCreditSettlementObserver(observer).
+			WithServingBlockNotifier(notifier).
+			WithManualCreditPaidReconciler(manual)
+
+		res := r.Process(context.Background(), []byte(`{}`), "sig")
+
+		require.Equal(t, 200, res.HTTPStatus)
+		require.Equal(t, []string{"in_credit"}, notifier.creditInvoices, "mirrored=%v", mirrored)
+		require.Equal(t, []bool{true}, notifier.creditSettlementObservations, "no new top-up from this send")
+		require.Empty(t, observer.accounts, "the booking is not observed twice")
+	}
 }
 
 func TestProcess_InvoicePaid_CreditSettlementFailureRetriesBeforeMirrorWrite(t *testing.T) {

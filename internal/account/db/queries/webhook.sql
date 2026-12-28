@@ -1,21 +1,32 @@
 -- Queries backing internal/account/webhook.pgxStore (the Stripe webhook
 -- side-effect surface). All operate on the ms_billing schema.
 
--- MarkEventProcessed records the event_id for idempotency. :execrows so
--- the caller can map 1 row → firstTime=true, 0 → duplicate.
--- name: MarkEventProcessed :execrows
-INSERT INTO ms_billing.webhook_events_processed (event_id, event_type)
-VALUES ($1, $2)
-ON CONFLICT (event_id) DO NOTHING;
+-- MarkEventInWork takes an event for one delivery: a new event, or one whose
+-- "in work" mark is older than takeover_seconds. It is one statement, so of two
+-- deliveries only one gets it. 1 row → this delivery runs the event; 0 rows →
+-- it is done, or another delivery holds it (EventIsDone tells which).
+-- name: MarkEventInWork :execrows
+INSERT INTO ms_billing.webhook_events_processed AS e (event_id, event_type, in_work_since)
+VALUES (sqlc.arg(event_id), sqlc.arg(event_type), now())
+ON CONFLICT (event_id) DO UPDATE SET in_work_since = now()
+WHERE e.in_work_since < now() - make_interval(secs => sqlc.arg(takeover_seconds)::float8);
+
+-- EventIsDone tells whether the work of a recorded event is finished.
+-- name: EventIsDone :one
+SELECT (in_work_since IS NULL)::boolean AS done
+FROM ms_billing.webhook_events_processed
+WHERE event_id = $1;
+
+-- MarkEventDone records that the work of an event is finished.
+-- name: MarkEventDone :exec
+UPDATE ms_billing.webhook_events_processed SET in_work_since = NULL WHERE event_id = $1;
 
 -- UnmarkEventProcessed deletes the idempotency row for an event so Stripe's
 -- redelivery of the same event_id re-enters the handler instead of being
--- short-circuited as a duplicate. The router calls this ONLY when dispatch
--- returned a 5xx (the side effect did not complete): mark-processed commits
--- BEFORE dispatch to serialize concurrent duplicate deliveries, so without this
--- compensation a transient handler failure would be permanently deduped and the
--- documented "500 → Stripe retries" recovery would never fire. Every handler's
--- writes are replay-idempotent, so re-running on redelivery is safe.
+-- held back. The router calls this ONLY when dispatch returned a 5xx (the side
+-- effect did not complete), so that the next delivery can run at once instead
+-- of after the takeover time. Every handler's writes are replay-idempotent, so
+-- re-running on redelivery is safe.
 -- name: UnmarkEventProcessed :exec
 DELETE FROM ms_billing.webhook_events_processed WHERE event_id = $1;
 

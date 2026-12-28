@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 	"time"
 )
 
@@ -222,6 +223,49 @@ func ExtraMembersMicros(p Plan, memberCount int) int64 {
 		return 0
 	}
 	return over * t.ExtraMemberFeeMicros
+}
+
+// AppModules is one app as the module allowance sees it: the plan that prices
+// it and how many modules it has installed.
+type AppModules struct {
+	Plan  Plan
+	Count int
+}
+
+// ExtraModulesMicros is what the given apps owe per period for modules beyond
+// their plans: each app is counted alone against the allowance of its own plan
+// and pays whole blocks (ModuleBlockMicros). One app never uses up, or lends,
+// the allowance of another, and blocks are rounded up per app before the sum.
+//
+// 🔴 NO BILL READS THIS YET. Every charge and bill still uses the account pool
+// (IncludedModules, AccountOverageMicros); they move here together, so that a
+// quote and the charge it announces never follow different rules.
+func ExtraModulesMicros(apps ...AppModules) int64 {
+	var total int64
+	for _, app := range apps {
+		total += ModuleBlockMicros(int64(app.Count) - int64(ModulesIncludedCutoff(app.Plan)))
+	}
+	return total
+}
+
+// ModulesIncludedCutoff is a plan's ModulesIncluded as a number a count or a
+// rank can be compared with: Unlimited (-1) becomes one no app can reach. It
+// fits the int4 parameters of db/queries/plan_modules.sql.
+func ModulesIncludedCutoff(p Plan) int {
+	if included := TermsFor(p).ModulesIncluded; included != Unlimited {
+		return included
+	}
+	return math.MaxInt32
+}
+
+// ModuleAllowanceColumns is every plan with its ModulesIncludedCutoff, as the
+// two parallel arrays a query over apps on different plans joins against.
+func ModuleAllowanceColumns() (plans []string, modulesIncluded []int32) {
+	for p := range planTerms {
+		plans = append(plans, string(p))
+		modulesIncluded = append(modulesIncluded, int32(ModulesIncludedCutoff(p))) //nolint:gosec // at most MaxInt32
+	}
+	return plans, modulesIncluded
 }
 
 // UsageAllowanceAccrues reports whether an app created at createdAt has earned

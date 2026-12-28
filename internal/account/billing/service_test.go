@@ -440,18 +440,21 @@ func (s *fakeStore) EnsureAccount(_ context.Context, userID uuid.UUID) (uuid.UUI
 	return a.id, "", nil
 }
 
-func (s *fakeStore) SetStripeCustomer(_ context.Context, accountID uuid.UUID, sid string) error {
+func (s *fakeStore) SetStripeCustomer(_ context.Context, accountID uuid.UUID, sid string) (string, error) {
 	if s.errSetStripeCustomer != nil {
-		return s.errSetStripeCustomer
+		return "", s.errSetStripeCustomer
 	}
 	for u, a := range s.accountsByUser {
 		if a.id == accountID {
-			a.stripeCustomerID = sid
-			s.accountsByUser[u] = a
-			return nil
+			// As the SQL statement: the first write stays.
+			if a.stripeCustomerID == "" {
+				a.stripeCustomerID = sid
+				s.accountsByUser[u] = a
+			}
+			return a.stripeCustomerID, nil
 		}
 	}
-	return errors.New("account not found")
+	return "", errors.New("account not found")
 }
 
 func (s *fakeStore) AccountByUser(_ context.Context, userID uuid.UUID) (uuid.UUID, bool, error) {

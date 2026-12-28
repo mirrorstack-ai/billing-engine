@@ -244,8 +244,10 @@ func (s *Service) PrepareAddPaymentMethod(ctx context.Context, req PrepareAddPay
 		if err != nil {
 			return nil, StripeError("create customer failed", err)
 		}
-		stripeCustomerID = cust.ID
-		if err := s.store.SetStripeCustomer(ctx, accountID, stripeCustomerID); err != nil {
+		// The id that comes back is the one the account keeps: a request that
+		// wrote first wins.
+		stripeCustomerID, err = s.store.SetStripeCustomer(ctx, accountID, cust.ID)
+		if err != nil {
 			// DB write failure, not a Stripe API failure — INTERNAL is
 			// the honest code. The orphan-Customer recovery path is
 			// covered by the operational reconciliation job; the caller's
@@ -307,8 +309,10 @@ func (s *Service) StartAddPaymentMethod(ctx context.Context, req StartAddPayment
 		if err != nil {
 			return nil, StripeError("create customer failed", err)
 		}
-		stripeCustomerID = cust.ID
-		if err := s.store.SetStripeCustomer(ctx, accountID, stripeCustomerID); err != nil {
+		// The id that comes back is the one the account keeps: a request that
+		// wrote first wins.
+		stripeCustomerID, err = s.store.SetStripeCustomer(ctx, accountID, cust.ID)
+		if err != nil {
 			return nil, Internal("persist stripe_customer_id failed", err)
 		}
 	} else if req.Email != "" {

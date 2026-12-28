@@ -341,21 +341,24 @@ func (q *Queries) SetPaymentMethodCardCountry(ctx context.Context, arg SetPaymen
 	return result.RowsAffected(), nil
 }
 
-const setStripeCustomer = `-- name: SetStripeCustomer :execrows
-UPDATE ms_billing.accounts SET stripe_customer_id = $2 WHERE id = $1
+const setStripeCustomer = `-- name: SetStripeCustomer :one
+UPDATE ms_billing.accounts
+SET stripe_customer_id = COALESCE(NULLIF(stripe_customer_id, ''), $1::text)
+WHERE id = $2
+RETURNING stripe_customer_id::text
 `
 
 type SetStripeCustomerParams struct {
-	ID               string      `json:"id"`
-	StripeCustomerID pgtype.Text `json:"stripe_customer_id"`
+	StripeCustomerID string `json:"stripe_customer_id"`
+	ID               string `json:"id"`
 }
 
-// SetStripeCustomer associates a Stripe Customer ID with an account.
-// :execrows so the caller can map 0 rows to ErrAccountNotFound.
-func (q *Queries) SetStripeCustomer(ctx context.Context, arg SetStripeCustomerParams) (int64, error) {
-	result, err := q.db.Exec(ctx, setStripeCustomer, arg.ID, arg.StripeCustomerID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+// SetStripeCustomer puts a Stripe Customer ID on an account that has none and
+// returns the id the account has after that: the first write stays. No row →
+// ErrAccountNotFound.
+func (q *Queries) SetStripeCustomer(ctx context.Context, arg SetStripeCustomerParams) (string, error) {
+	row := q.db.QueryRow(ctx, setStripeCustomer, arg.StripeCustomerID, arg.ID)
+	var stripe_customer_id string
+	err := row.Scan(&stripe_customer_id)
+	return stripe_customer_id, err
 }

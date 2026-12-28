@@ -141,6 +141,20 @@ func (q *Queries) DuplicateFingerprintPM(ctx context.Context, arg DuplicateFinge
 	return id, err
 }
 
+const eventIsDone = `-- name: EventIsDone :one
+SELECT (in_work_since IS NULL)::boolean AS done
+FROM ms_billing.webhook_events_processed
+WHERE event_id = $1
+`
+
+// EventIsDone tells whether the work of a recorded event is finished.
+func (q *Queries) EventIsDone(ctx context.Context, eventID string) (bool, error) {
+	row := q.db.QueryRow(ctx, eventIsDone, eventID)
+	var done bool
+	err := row.Scan(&done)
+	return done, err
+}
+
 const failAddCardRequestBySetupIntent = `-- name: FailAddCardRequestBySetupIntent :execrows
 UPDATE ms_billing.add_card_requests
 SET status       = 'failed',
@@ -335,24 +349,38 @@ func (q *Queries) InsertPaymentMethod(ctx context.Context, arg InsertPaymentMeth
 	return i, err
 }
 
-const markEventProcessed = `-- name: MarkEventProcessed :execrows
-
-INSERT INTO ms_billing.webhook_events_processed (event_id, event_type)
-VALUES ($1, $2)
-ON CONFLICT (event_id) DO NOTHING
+const markEventDone = `-- name: MarkEventDone :exec
+UPDATE ms_billing.webhook_events_processed SET in_work_since = NULL WHERE event_id = $1
 `
 
-type MarkEventProcessedParams struct {
-	EventID   string `json:"event_id"`
-	EventType string `json:"event_type"`
+// MarkEventDone records that the work of an event is finished.
+func (q *Queries) MarkEventDone(ctx context.Context, eventID string) error {
+	_, err := q.db.Exec(ctx, markEventDone, eventID)
+	return err
+}
+
+const markEventInWork = `-- name: MarkEventInWork :execrows
+
+INSERT INTO ms_billing.webhook_events_processed AS e (event_id, event_type, in_work_since)
+VALUES ($1, $2, now())
+ON CONFLICT (event_id) DO UPDATE SET in_work_since = now()
+WHERE e.in_work_since < now() - make_interval(secs => $3::float8)
+`
+
+type MarkEventInWorkParams struct {
+	EventID         string  `json:"event_id"`
+	EventType       string  `json:"event_type"`
+	TakeoverSeconds float64 `json:"takeover_seconds"`
 }
 
 // Queries backing internal/account/webhook.pgxStore (the Stripe webhook
 // side-effect surface). All operate on the ms_billing schema.
-// MarkEventProcessed records the event_id for idempotency. :execrows so
-// the caller can map 1 row → firstTime=true, 0 → duplicate.
-func (q *Queries) MarkEventProcessed(ctx context.Context, arg MarkEventProcessedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markEventProcessed, arg.EventID, arg.EventType)
+// MarkEventInWork takes an event for one delivery: a new event, or one whose
+// "in work" mark is older than takeover_seconds. It is one statement, so of two
+// deliveries only one gets it. 1 row → this delivery runs the event; 0 rows →
+// it is done, or another delivery holds it (EventIsDone tells which).
+func (q *Queries) MarkEventInWork(ctx context.Context, arg MarkEventInWorkParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markEventInWork, arg.EventID, arg.EventType, arg.TakeoverSeconds)
 	if err != nil {
 		return 0, err
 	}
@@ -621,12 +649,10 @@ DELETE FROM ms_billing.webhook_events_processed WHERE event_id = $1
 
 // UnmarkEventProcessed deletes the idempotency row for an event so Stripe's
 // redelivery of the same event_id re-enters the handler instead of being
-// short-circuited as a duplicate. The router calls this ONLY when dispatch
-// returned a 5xx (the side effect did not complete): mark-processed commits
-// BEFORE dispatch to serialize concurrent duplicate deliveries, so without this
-// compensation a transient handler failure would be permanently deduped and the
-// documented "500 → Stripe retries" recovery would never fire. Every handler's
-// writes are replay-idempotent, so re-running on redelivery is safe.
+// held back. The router calls this ONLY when dispatch returned a 5xx (the side
+// effect did not complete), so that the next delivery can run at once instead
+// of after the takeover time. Every handler's writes are replay-idempotent, so
+// re-running on redelivery is safe.
 func (q *Queries) UnmarkEventProcessed(ctx context.Context, eventID string) error {
 	_, err := q.db.Exec(ctx, unmarkEventProcessed, eventID)
 	return err

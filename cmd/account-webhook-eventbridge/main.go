@@ -79,6 +79,12 @@ func buildRouter() *webhook.Router {
 	// restricted rk_* needs charges:read and customers:write). Still inside
 	// the billing-engine trust boundary (CLAUDE.md).
 	stripeKey := config.MustEnv("STRIPE_SECRET_KEY")
+	// Only events of the key's own Stripe mode are worked.
+	livemode, err := billingstripe.KeyLivemode(stripeKey)
+	if err != nil {
+		slog.Error("STRIPE_SECRET_KEY refused", "error", err)
+		os.Exit(1)
+	}
 	pool := config.MustPgxPool()
 
 	verifier := billingstripe.NewVerifier(webhookSecret)
@@ -183,6 +189,7 @@ func buildRouter() *webhook.Router {
 	// when APPLICATIONS_INTERNAL_URL / INTERNAL_SECRET are unset.
 	notifier := standing.NewNotifierFromEnvWithStatus(pool, status, slog.Default())
 	router := webhook.NewRouter(verifier, store, charges, charges, slog.Default()).
+		WithExpectedLivemode(livemode).
 		WithServingBlockNotifier(notifier).
 		WithCreditPaidReconciler(guardedAutoTopUpRecovery).
 		WithManualCreditPaidReconciler(guardedManualPurchaseRecovery).
@@ -202,11 +209,12 @@ func buildRouter() *webhook.Router {
 // path) and calls router.ProcessTrusted — no signature verification, trust
 // comes from the transport (see package doc).
 //
-// A non-nil error is returned ONLY when the result is a genuine 5xx, so
-// EventBridge's own per-target retry policy + DLQ kicks in. A malformed /
-// undecodable Detail is logged and acked with a nil error: there is no
-// reason to let EventBridge retry forever on a payload that will never
-// parse.
+// A non-nil error is returned ONLY when the result is a genuine 5xx. The rule
+// invokes this function asynchronously, so Lambda retries a failed call twice,
+// about one and two minutes apart, and then hands the event to the function's
+// on-failure destination if it has one (the rule's own DLQ covers delivery
+// failures only). A malformed / undecodable Detail is logged and acked with a
+// nil error: no retry would make it parse.
 func eventBridgeHandler(router *webhook.Router) func(context.Context, events.EventBridgeEvent) error {
 	return func(ctx context.Context, evt events.EventBridgeEvent) error {
 		var event stripego.Event

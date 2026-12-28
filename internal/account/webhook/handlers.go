@@ -40,9 +40,16 @@ func (r *Router) handleCustomerUpdated(ctx context.Context, event stripego.Event
 		return Result{HTTPStatus: 200, Status: StatusDriftWarning}
 	}
 
+	// Stripe's card of now, not the one in the event: a delivery worked again
+	// later must not put an older choice back.
+	current, err := r.pmSetter.GetCustomer(ctx, customer.ID)
+	if err != nil {
+		r.log.ErrorContext(ctx, "customer.updated read customer failed", "event_id", event.ID, "error", err)
+		return Result{HTTPStatus: 500, Status: StatusInternal}
+	}
 	defaultPM := ""
-	if customer.InvoiceSettings != nil && customer.InvoiceSettings.DefaultPaymentMethod != nil {
-		defaultPM = customer.InvoiceSettings.DefaultPaymentMethod.ID
+	if current.InvoiceSettings != nil && current.InvoiceSettings.DefaultPaymentMethod != nil {
+		defaultPM = current.InvoiceSettings.DefaultPaymentMethod.ID
 	}
 	if err := r.store.SetDefaultPaymentMethod(ctx, customer.ID, defaultPM); err != nil {
 		r.log.ErrorContext(ctx, "customer.updated set default PM failed", "event_id", event.ID, "error", err)
@@ -485,8 +492,11 @@ func (r *Router) handleInvoiceLifecycle(ctx context.Context, event stripego.Even
 		r.log.ErrorContext(ctx, "invoice event apply status failed", "event_id", event.ID, "type", event.Type, "error", err)
 		return Result{HTTPStatus: 500, Status: StatusInternal}
 	}
+	// A paid credit invoice sends the standing again even when the credit was
+	// booked before: a delivery that stopped after the booking never sent it.
+	tellCredit := creditSettlement.Found || creditFailure.Transitioned
 	if !found {
-		if creditSettlement.Transitioned || creditFailure.Transitioned {
+		if tellCredit {
 			// Credit invoices intentionally live outside the ordinary invoice
 			// mirror. Route their standing notification through the explicit
 			// ledger owner lookup; ordinary invoice notification never names
@@ -532,7 +542,7 @@ func (r *Router) handleInvoiceLifecycle(ctx context.Context, event stripego.Even
 	// best-effort (C6). Fired on every lifecycle event rather than diffed —
 	// the receiving side is idempotent (see package standing).
 	if creditOperation != "" {
-		if creditSettlement.Transitioned || creditFailure.Transitioned {
+		if tellCredit {
 			r.notifyCreditInvoice(
 				creditledger.WithSettlementObservation(ctx),
 				inv.ID,

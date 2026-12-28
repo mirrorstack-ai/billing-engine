@@ -40,7 +40,8 @@ func IsSettlementObservation(ctx context.Context) bool {
 // Settlement reports whether a Stripe invoice belongs to a credit operation
 // and whether this call committed the first balance-advancing transition.
 // Transitioned is the sole signal observers should use: webhook/RPC replays
-// remain found but never reconcile/notify a second time.
+// remain found but never reconcile a second time. Only the webhook's standing
+// message is sent for every paid delivery; its receiver takes it twice.
 type Settlement struct {
 	Found        bool
 	Transitioned bool

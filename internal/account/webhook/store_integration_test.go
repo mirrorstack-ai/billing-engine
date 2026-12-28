@@ -96,17 +96,38 @@ func (s *integrationManualPurchaseStripe) VoidInvoice(
 	return billingstripe.Invoice{}, fmt.Errorf("unexpected void invoice")
 }
 
-func TestPgxStore_MarkEventProcessed_FirstTimeAndDuplicate(t *testing.T) {
+func TestPgxStore_MarkEventInWork_TakesOnceAndDoneStaysDone(t *testing.T) {
 	pool := testutil.NewTestDB(t)
 	store := webhook.NewStore(pool)
+	ctx := context.Background()
+	take := func() webhook.EventState {
+		state, err := store.MarkEventInWork(ctx, "evt_test_1", "customer.created")
+		require.NoError(t, err)
+		return state
+	}
+	age := func(d time.Duration) {
+		_, err := pool.Exec(ctx, `UPDATE ms_billing.webhook_events_processed
+			SET in_work_since = now() - make_interval(secs => $1) WHERE event_id = 'evt_test_1'`, d.Seconds())
+		require.NoError(t, err)
+	}
 
-	firstTime, err := store.MarkEventProcessed(context.Background(), "evt_test_1", "customer.created")
-	require.NoError(t, err)
-	require.True(t, firstTime)
+	require.Equal(t, webhook.EventClaimed, take())
+	require.Equal(t, webhook.EventInWork, take())
+	age(61 * time.Second)
+	require.Equal(t, webhook.EventInWork, take())
+	age(webhook.EventTakeoverAfter + time.Second)
+	require.Equal(t, webhook.EventClaimed, take(), "an old mark is taken over")
+	require.Equal(t, webhook.EventInWork, take(), "and only once")
+	require.NoError(t, store.MarkEventDone(ctx, "evt_test_1"))
+	require.Equal(t, webhook.EventDone, take())
 
-	firstTime2, err := store.MarkEventProcessed(context.Background(), "evt_test_1", "customer.created")
+	// A row as it lies in the table today, and as the program before writes it.
+	_, err := pool.Exec(ctx, `INSERT INTO ms_billing.webhook_events_processed (event_id, event_type, processed_at)
+		VALUES ('evt_old', 'invoice.paid', now() - interval '1 day')`)
 	require.NoError(t, err)
-	require.False(t, firstTime2, "second insert of same event_id should return firstTime=false")
+	state, err := store.MarkEventInWork(ctx, "evt_old", "invoice.paid")
+	require.NoError(t, err)
+	require.Equal(t, webhook.EventDone, state)
 }
 
 func TestRouter_LateInvoicePaidForRetiredOrgACKsWithoutRelaxingCollection(t *testing.T) {

@@ -2,9 +2,11 @@ package stripe
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	stripego "github.com/stripe/stripe-go/v85"
@@ -49,10 +51,10 @@ func NewAutoTopUpClient(secretKey string) AutoTopUpClient {
 //
 // stripe-go defaults to DefaultMaxNetworkRetries = 2 (stripe.go:50), so
 // a single call to a method in this file could put three write requests
-// on the wire while the caller sees one return value. Seven of this
+// on the wire while the caller sees one return value. Six of this
 // client's mutations take no idempotency key at all — PayInvoice,
 // DeleteDraftInvoice, DetachPaymentMethod, SetDefaultPaymentMethod,
-// CreateCustomer, UpdateCustomerEmail, CreateCheckoutSession — so for
+// UpdateCustomerEmail, CreateCheckoutSession — so for
 // those the provider has nothing to deduplicate on but its own resource
 // semantics.
 //
@@ -70,10 +72,23 @@ func NewAutoTopUpClient(secretKey string) AutoTopUpClient {
 // covers both, and this is the direction that fails safe.
 const maxNetworkRetries int64 = 0
 
-// stripeHTTPTimeout matches stripe-go's own default (stripe.go:1768) so
-// that stating the transport explicitly does not silently change how
-// long a call waits.
-const stripeHTTPTimeout = 80 * time.Second
+// stripeHTTPTimeout is how long one call waits for Stripe: well under the 60
+// seconds the payment event consumer may run, so that a slow answer is an error
+// the caller handles. stripe-go's own default is 80 seconds.
+const stripeHTTPTimeout = 20 * time.Second
+
+// KeyLivemode tells whether a Stripe API key is a live-mode key. It is a prefix
+// allow-list: a form nobody expected is an error, never a guess. The error never
+// carries any part of the key.
+func KeyLivemode(secretKey string) (bool, error) {
+	switch {
+	case strings.HasPrefix(secretKey, "sk_live_"), strings.HasPrefix(secretKey, "rk_live_"):
+		return true, nil
+	case strings.HasPrefix(secretKey, "sk_test_"), strings.HasPrefix(secretKey, "rk_test_"):
+		return false, nil
+	}
+	return false, errors.New("stripe: unknown API key form (want sk_live_, rk_live_, sk_test_ or rk_test_)")
+}
 
 // newRealClient builds an isolated Stripe API client whose transport
 // behaviour is stated rather than inherited.
@@ -136,6 +151,15 @@ type realClient struct {
 	sc *stripeclient.API
 }
 
+// timeNow is the clock of the customer key.
+var timeNow = time.Now
+
+// customerConflictWaits are the pauses before the same customer create is sent
+// again after a 409, about 8 seconds in all.
+var customerConflictWaits = []time.Duration{
+	250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second,
+}
+
 // CreateCustomer creates a Stripe Customer carrying our canonical
 // metadata anchor (billing_account_id). The metadata is what makes
 // owner-migration (user → org) safe without re-keying Stripe — the
@@ -145,13 +169,37 @@ func (c *realClient) CreateCustomer(ctx context.Context, billingAccountID, email
 	params := &stripego.CustomerParams{}
 	params.Context = ctx
 	params.AddMetadata("billing_account_id", billingAccountID)
+	// The idempotency key is what makes two first-card requests of one account
+	// one Customer. Stripe keeps a key at least 24 hours, repeats a 500 saved
+	// under it and refuses it with other parameters, so the key also names the
+	// email and the minute: such an answer holds for a minute at most. A second
+	// Customer made that way stays unused, because the account keeps the first
+	// one written.
+	sum := sha256.Sum256([]byte(email))
+	params.SetIdempotencyKey(fmt.Sprintf("create-customer-%s-%x-%d", billingAccountID, sum[:8], timeNow().Unix()/60))
 	// Stripe requires an email to confirm a setup-mode Checkout Session
 	// (and uses it for receipts/dunning). Only set when present so an
 	// empty value doesn't get sent.
 	if email != "" {
 		params.Email = stripego.String(email)
 	}
-	return c.sc.Customers.New(params)
+	cust, err := c.sc.Customers.New(params)
+	// 409: the create with this key is still running. Stripe says to wait and
+	// send the same again (docs.stripe.com/error-low-level); the answer is then
+	// that of the first, so this never makes a second Customer.
+	for _, wait := range customerConflictWaits {
+		var stripeErr *stripego.Error
+		if !errors.As(err, &stripeErr) || stripeErr.HTTPStatusCode != http.StatusConflict {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		cust, err = c.sc.Customers.New(params)
+	}
+	return cust, err
 }
 
 // UpdateCustomerEmail backfills the email on an existing Customer (one
